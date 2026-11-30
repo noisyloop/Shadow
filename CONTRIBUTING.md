@@ -378,6 +378,7 @@ Before opening a PR, verify:
 - [ ] All Python tests pass: `python -m pytest tests/ -v` (all pass)
 - [ ] All Rust tests pass: `cargo test` (cli/)
 - [ ] Mobile crypto tests pass: `npm run test:crypto` (mobile/)
+- [ ] End-to-end CLI tests pass: `cargo build --release` in `cli/`, then `python -m pytest tests/test_e2e_cli.py -v` (two real CLI processes through `tests/tools/mini_relay.py`)
 - [ ] If you changed key agreement or wire formats, regenerate `tests/vectors/pq_x3dh_v1.json` (`python3 tests/vectors/gen_pq_vectors.py`) and confirm Rust and mobile still pass
 - [ ] TypeScript type-checks clean: `npx tsc --noEmit` (mobile/)
 - [ ] No new Rust lint warnings: `cargo clippy -- -D warnings`

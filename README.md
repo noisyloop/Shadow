@@ -4,8 +4,7 @@
 
 Shadow is an open-source, research-grade encrypted messaging protocol with reference implementations in Python, Rust and TypeScript. It implements the Signal Double Ratchet and an X3DH handshake from scratch, hardened with a hybrid post-quantum key agreement (X25519 + ML-KEM-768), with a focus on auditability, minimal dependencies, and a privacy model that does not require a phone number or any KYC-linked identifier.
 
-> **⚠️ Status: research prototype. It is not yet a working messenger.**
-> The cryptographic core is implemented and tested, but the pieces that connect two real people (prekey distribution, session setup, signed relay publishing, receive-and-decrypt) are not finished. See [What works today](#what-works-today) and [What is not built yet](#what-is-not-built-yet). Do not use Shadow to protect real secrets. It has had no independent audit.
+> **⚠️ Status: research prototype.** Two `shadow` CLI instances can now exchange end-to-end encrypted messages through a Nostr relay, verified end to end against a local relay. It has **not been tested against public relays**, the mobile app is not networked yet, and it has had **no independent audit**. Do not use Shadow to protect real secrets. See [What works today](#what-works-today) and [What is not built yet](#what-is-not-built-yet).
 
 ---
 
@@ -22,22 +21,20 @@ This is also a response to ongoing 0-day vulnerabilities affecting encryption im
 | Component | Works | Does not work yet |
 |---|---|---|
 | **Python reference** (`core/`, `transport/`) | Full protocol as a library: hybrid X3DH, Double Ratchet, sealed sender, Nostr events. **44 tests pass**, including full two-party conversations over an in-process relay. | No command-line app or UI. Only exercised against the in-process `LocalRelay`, never against a live relay. |
-| **Rust CLI** (`cli/`) | `init`, `add`, `key show/rotate/passwd`. Identity generation, contacts, and a **passphrase-encrypted local store** (Argon2id + XChaCha20-Poly1305). Crypto library (ratchet, hybrid X3DH) with 23 passing tests. | **Cannot exchange messages.** No command establishes a session, so `send` and the chat TUI refuse to run. `send` publishes *unsigned* Nostr events (public relays reject these). `recv` does not decrypt; it stores `<encrypted — N bytes>` placeholders. |
+| **Rust CLI** (`cli/`) | **Sends and receives messages.** `init`, `add`, `key show/publish/rotate/passwd`, `send`, `recv`, and an interactive chat TUI. Publishes a prekey bundle to a relay, starts a hybrid post-quantum session automatically on first send, signs events with BIP340 Schnorr, verifies and decrypts on `recv`. Keys, sessions and history are in a **passphrase-encrypted store**. 60 unit tests, plus 6 end-to-end tests that run two real CLI processes through a real WebSocket relay. | Not tested against public relays. No sealed sender (the relay sees both Nostr keys, and the sender's identity key on the first message). The TUI pauses while it talks to the relay; `r` refreshes, there is no live push. No contact verification UI beyond pinning. |
 | **Mobile** (`mobile/`) | Identity and prekey generation, secure key storage, QR display/scan of identity keys, contact list, verification screen. Crypto layer (hybrid X3DH, ratchet) with 9 passing tests. | **Not connected to the network**: the Nostr client exists but nothing uses it. Chat without a session just stores plaintext locally. No handshake is ever started. UI has no automated tests. |
-| **Cross-implementation** | A shared test vector proves Python, Rust and TypeScript derive the same session key and decrypt the same hybrid handshake message. | Rust and mobile have no sealed-sender code; wire formats outside X3DH are not cross-tested. |
+| **Cross-implementation** | Shared vectors prove Python, Rust and TypeScript derive the same session key and decrypt the same hybrid handshake message; Rust parses and re-emits Python's binary `InitialMessage` byte for byte; Rust verifies Python-signed Nostr events and Python's relay accepts Rust-signed ones. | The CLI's message framing and bundle event are Rust-only; the Python library cannot yet talk to the CLI. Rust and mobile have no sealed-sender code. |
 
-In short: **the cryptography is real and verified; the application around it is a scaffold.**
+In short: **the CLI is a working (local-relay-tested) messenger with real cryptography; mobile is still a scaffold.**
 
 ## What is not built yet
 
-These are the gaps between "tested crypto library" and "two people can talk":
-
-1. **Prekey distribution.** Alice needs Bob's prekey bundle to start a session. There is no server or Nostr convention for publishing and fetching bundles (`PrekeyServer` is an in-memory stub), and `shadow add` takes only an identity key, not a bundle.
-2. **Session establishment in the CLI and mobile app.** `x3dh_send` / `x3dh_receive` are not called from any command or screen.
-3. **Signed Nostr events in Rust.** BIP340 Schnorr signing exists only in Python. The Rust `recv` checks the event id but not the signature.
-4. **Receive-and-decrypt.** The Rust `recv` does not decrypt, and the mobile app never receives.
-5. **Sealed sender outside Python.** Rust and mobile send raw ratchet ciphertext, not sealed envelopes.
-6. **Mobile networking.** Wire `transport/nostr.ts` into the chat flow.
+1. **Public-relay testing.** The CLI is verified against a strict local relay (`tests/tools/mini_relay.py`) but not against real public relays, which may rate-limit, require authentication, or drop kind-30078 events.
+2. **Mobile networking and handshake.** Wire `transport/nostr.ts` and the existing X3DH code into the mobile chat flow, and publish/fetch prekey bundles there (the bundle format is specified in `docs/PROTOCOL.md` 6.7).
+3. **Sealed sender outside Python.** The CLI sends ratchet messages in a plain signed Nostr event. The relay can see who talks to whom (Nostr keys) and the sender's identity key on the first message.
+4. **Python library ↔ CLI interop.** The Python reference implements the handshake and sealed sender but not the CLI's framing or bundle events.
+5. **Live receiving.** `recv` polls; the TUI refreshes on `r`.
+6. **Smaller items:** replay of an *old* prekey bundle by a relay is detected only when the handshake fails; one-time prekeys come from a published pool, so two senders can occasionally pick the same one (the second must retry).
 
 ---
 
@@ -87,14 +84,18 @@ Shadow/
 │   ├── test_x3dh.py             # 5 tests — X3DH handshake + OPK replenishment
 │   ├── test_integration.py      # 8 tests — sealed sender + Nostr + wire-format hardening
 │   ├── test_pq.py               # 23 tests — hybrid PQ, downgrade attacks, interop vector
-│   └── vectors/                 # Cross-implementation test vector (Python → Rust/TS)
+│   ├── test_e2e_cli.py          # 6 tests — two real CLI processes via a real relay
+│   ├── tools/mini_relay.py      # Strict NIP-01 relay used by the e2e tests
+│   └── vectors/                 # Cross-implementation vectors (Python → Rust/TS)
 ├── cli/                         # Rust CLI/TUI
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs              # clap CLI: init, add, send, recv, key
 │       ├── commands/            # init, add, key, send, recv
+│       ├── messaging.rs         # send (handshake or ratchet) / receive (verify, decrypt)
+│       ├── prekeys.rs           # publish/fetch prekey bundles over Nostr
 │       ├── crypto/              # ratchet.rs, identity.rs, x3dh.rs, pq.rs (ML-KEM-768)
-│       ├── transport/           # nostr.rs (tokio-tungstenite WebSocket)
+│       ├── transport/           # nostr.rs (BIP340-signed events, WebSocket relay client)
 │       ├── tui/                 # app.rs, ui.rs (ratatui TUI)
 │       ├── store.rs             # ~/.shadow/ encrypted persistence
 │       └── vault.rs             # Argon2id key wrapping + XChaCha20-Poly1305
@@ -122,9 +123,9 @@ Shadow/
 |---|---|---|
 | 0 | Double Ratchet (Python) | ✅ Done, 8 tests |
 | 1 | X3DH handshake (Python) | ✅ Done, 5 tests |
-| 2 | Nostr transport | 🟡 Python client + in-process relay tested; Rust publishes unsigned events; mobile client not wired in |
+| 2 | Nostr transport | 🟡 Signed events + relay client work in Python and Rust (tested against a local relay); not tested on public relays; mobile client not wired in |
 | 3 | Sealed sender | 🟡 Done and tested in Python only |
-| 4 | Rust CLI/TUI | 🟡 Crypto, identity, contacts and encrypted store work; **no session setup, send/recv not functional** |
+| 4 | Rust CLI/TUI | ✅ Two instances exchange encrypted messages end to end (local relay); 🟡 no sealed sender, no public-relay testing |
 | 5 | Mobile app | 🟡 UI scaffold and key management; **not networked, no handshake** |
 | 6 | Hardening | 🟡 In progress (below) |
 
@@ -154,23 +155,41 @@ pip install "cryptography>=48" pytest websockets   # >=48 needed for ML-KEM-768
 python -m pytest tests/ -v
 ```
 
-Expected: `44 passed`
+Expected: `44 passed` (plus 6 end-to-end CLI tests, which run only after `cargo build --release` in `cli/`; they are skipped otherwise)
 
 ### Rust CLI
 
 ```bash
 cd cli
-cargo test                    # 23 tests
+cargo test                    # 60 tests
 cargo build --release
-./target/release/shadow init          # asks you to choose a passphrase (min 10 chars)
-./target/release/shadow key show      # prompts for it, prints your identity key
-./target/release/shadow add alice <64-hex-identity-key>
-./target/release/shadow key passwd    # change the passphrase
+export PATH="$PWD/target/release:$PATH"
 ```
 
-Your keys, contacts and message history are encrypted under that passphrase. **It cannot be recovered if lost.** For scripts you may set `SHADOW_PASSPHRASE`, but that is visible to other processes of the same user. A store created by an older version (plaintext) is encrypted automatically the first time you unlock it.
+**Talking to someone** (both people run `shadow`; pick any Nostr relay URL you both can reach, shown here as `$RELAY`):
 
-`shadow send` and `shadow recv` currently cannot exchange messages; see [What is not built yet](#what-is-not-built-yet).
+```bash
+# each person, once
+shadow init                           # choose a passphrase (min 10 chars)
+shadow key show                       # prints your identity key and Nostr key, and the exact `add` command to share
+shadow key publish --relay $RELAY     # publish your prekey bundle so others can start a session
+
+# add each other (use the values from the other person's `key show`)
+shadow add alice <identity-key> --nostr <nostr-key>
+
+# talk
+shadow send alice -m "hello" --relay $RELAY     # first send sets up a post-quantum secure session
+shadow recv --relay $RELAY                      # fetch, verify and decrypt new messages
+shadow send alice --relay $RELAY                # interactive chat (i: type, Enter: send, r: refresh, q: quit)
+```
+
+Your keys, contacts and message history are encrypted under your passphrase. **It cannot be recovered if lost.** For scripts you may set `SHADOW_PASSPHRASE`, but that is visible to other processes of the same user. A store created by an older version is upgraded automatically the first time you unlock it (plaintext is encrypted; a missing Nostr key or post-quantum prekey is generated).
+
+To try it without a public relay, run the bundled test relay in another terminal and use `--relay ws://127.0.0.1:7777`:
+
+```bash
+python3 tests/tools/mini_relay.py 7777 /tmp/relay.log
+```
 
 ### Mobile (React Native / Expo)
 
@@ -181,7 +200,7 @@ npm run test:crypto           # hybrid X3DH tests (runs under Node)
 npx expo start
 ```
 
-The app builds a key identity and UI but does not send messages over the network yet.
+The app builds a key identity and UI but does not send messages over the network yet (the CLI does; see above).
 
 ---
 

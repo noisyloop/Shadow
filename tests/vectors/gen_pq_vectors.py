@@ -76,6 +76,7 @@ vector = {
         "spk_id": init.spk_id, "opk_id": init.opk_id,
         "header_bytes": h(init.header_bytes), "ciphertext": h(init.ciphertext),
         "pq_ct": h(init.pq_ct),
+        "wire": h(init.serialize()),   # Python's binary wire format (PROTOCOL 7.3)
     },
 }
 out = os.path.join(os.path.dirname(__file__), "pq_x3dh_v1.json")

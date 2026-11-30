@@ -2,7 +2,13 @@
 
 use anyhow::Result;
 
-use crate::store::{prompt_passphrase, PromptKind, Store};
+use anyhow::Context;
+
+use crate::{
+    prekeys::publish_bundle,
+    store::{prompt_passphrase, PromptKind, Store},
+    transport::nostr::{RelayClient, DEFAULT_RELAY},
+};
 
 pub fn show() -> Result<()> {
     let store    = Store::open()?;
@@ -15,8 +21,18 @@ pub fn show() -> Result<()> {
     println!("  ─────────────────────────────────────────────────────────────");
     println!("  {}", pub_hex);
     println!();
+    println!("  Nostr public key (your address on the relay network):");
+    println!("  {}", id_store.nostr_pub.as_deref().unwrap_or("(none)"));
+    println!();
     println!("  SPK id:      {}", id_store.spk.id);
     println!("  OPKs left:   {}", id_store.opks.len());
+    println!();
+    println!("  A contact adds you with:");
+    println!(
+        "    shadow add <name> {} --nostr {}",
+        pub_hex,
+        id_store.nostr_pub.as_deref().unwrap_or("<nostr-key>")
+    );
     println!();
     println!("  QR code (share to add as contact):");
     println!();
@@ -39,7 +55,24 @@ pub fn rotate() -> Result<()> {
         old_id, id_store.spk.id
     );
     println!("New SPK pub: {}", hex::encode(id_store.spk.pub_key));
+    println!("Run `shadow key publish` so contacts can fetch the new prekey.");
 
+    Ok(())
+}
+
+/// Publish (or refresh) our prekey bundle so contacts can start a session.
+pub async fn publish(relay_url: Option<&str>) -> Result<()> {
+    let store    = Store::open()?;
+    let id_store = store.load_identity()?;
+    let relay_url = relay_url.unwrap_or(DEFAULT_RELAY);
+    let relay = RelayClient::new(relay_url);
+    publish_bundle(&relay, &id_store)
+        .await
+        .with_context(|| format!("could not publish to {relay_url}"))?;
+    println!(
+        "Prekey bundle published to {relay_url} ({} one-time prekeys).",
+        id_store.opks.len()
+    );
     Ok(())
 }
 

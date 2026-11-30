@@ -27,7 +27,14 @@ use crate::crypto::{
     identity::{DeviceIdentity, OneTimePreKey, SignedPreKey},
     ratchet::RatchetState,
 };
+use crate::transport::nostr::{generate_nostr_keypair, now_unix, NostrPrivKey, NostrPubKey};
 use crate::vault::{KeystoreFile, Vault};
+
+/// How long a rotated-out signed prekey is kept so in-flight handshakes that
+/// used it can still be completed (PROTOCOL 8.1).
+pub const SPK_GRACE_SECS: u64 = 48 * 3600;
+/// Cap on remembered event ids (oldest are dropped first).
+const SEEN_CAP: usize = 5000;
 
 // ─────────────────────────────────────────────────────────────
 // Shadow home directory
@@ -136,9 +143,19 @@ pub struct IdentityStore {
     pub spk_gen:  u32,                   // SPK generation counter
     pub opks:     Vec<OneTimePreKey>,    // unspent OPK pool
     pub opk_counter: u32,
-    /// Optional secp256k1 Nostr key (hex) for relay publishing
+    /// secp256k1 Nostr key (hex) for signing relay events. Generated on init,
+    /// or on first load for stores created before it was required.
     pub nostr_priv: Option<String>,
     pub nostr_pub:  Option<String>,
+    /// Signed prekeys that were rotated out, kept for `SPK_GRACE_SECS`.
+    #[serde(default)]
+    pub retired_spks: Vec<RetiredSpk>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetiredSpk {
+    pub spk:        SignedPreKey,
+    pub retired_at: u64,
 }
 
 impl IdentityStore {
@@ -146,24 +163,74 @@ impl IdentityStore {
         let identity = DeviceIdentity::generate();
         let spk = identity.generate_spk(0);
         let opks = identity.generate_opks(10, 0);
+        let (np, nk) = generate_nostr_keypair();
         IdentityStore {
             identity,
             spk,
             spk_gen: 0,
             opk_counter: 10,
             opks,
-            nostr_priv: None,
-            nostr_pub: None,
+            nostr_priv: Some(hex::encode(np)),
+            nostr_pub: Some(hex::encode(nk)),
+            retired_spks: Vec::new(),
         }
+    }
+
+    /// Generate a Nostr key if missing. Returns true if the store changed.
+    pub fn ensure_nostr_key(&mut self) -> bool {
+        if self.nostr_priv.is_some() && self.nostr_pub.is_some() {
+            return false;
+        }
+        let (np, nk) = generate_nostr_keypair();
+        self.nostr_priv = Some(hex::encode(np));
+        self.nostr_pub = Some(hex::encode(nk));
+        true
+    }
+
+    /// The Nostr keypair used to sign relay events.
+    pub fn nostr_keys(&self) -> Result<(NostrPrivKey, NostrPubKey)> {
+        let dec = |h: &Option<String>, what: &str| -> Result<[u8; 32]> {
+            let b = hex::decode(h.as_deref().ok_or_else(|| anyhow!("missing Nostr {what}"))?)
+                .map_err(|_| anyhow!("Nostr {what} is not valid hex"))?;
+            b.try_into().map_err(|_| anyhow!("Nostr {what} must be 32 bytes"))
+        };
+        Ok((dec(&self.nostr_priv, "private key")?, dec(&self.nostr_pub, "public key")?))
+    }
+
+    /// Find a signed prekey by id: the current one, or a retired one still
+    /// inside its grace period.
+    pub fn find_spk(&self, id: u32) -> Option<&SignedPreKey> {
+        if self.spk.id == id {
+            return Some(&self.spk);
+        }
+        self.retired_spks.iter().map(|r| &r.spk).find(|s| s.id == id)
+    }
+
+    /// Drop retired prekeys past their grace period. Returns true if any were dropped.
+    pub fn purge_retired(&mut self, now: u64) -> bool {
+        let before = self.retired_spks.len();
+        self.retired_spks.retain(|r| now.saturating_sub(r.retired_at) < SPK_GRACE_SECS);
+        self.retired_spks.len() != before
+    }
+
+    /// Remove and return a one-time prekey by id (each is single-use).
+    pub fn consume_opk(&mut self, id: u32) -> Option<OneTimePreKey> {
+        let i = self.opks.iter().position(|o| o.id == id)?;
+        Some(self.opks.remove(i))
     }
 
     pub fn identity_pub_hex(&self) -> String {
         hex::encode(self.identity.ik_dh_pub)
     }
 
+    /// Rotate the signed prekey (and its ML-KEM key). The old one is retained
+    /// for `SPK_GRACE_SECS` so handshakes already in flight still complete.
     pub fn rotate_spk(&mut self) {
         self.spk_gen += 1;
-        self.spk = self.identity.generate_spk(self.spk_gen);
+        let new = self.identity.generate_spk(self.spk_gen);
+        let old = std::mem::replace(&mut self.spk, new);
+        self.retired_spks.push(RetiredSpk { spk: old, retired_at: now_unix() });
+        self.purge_retired(now_unix());
     }
 
     pub fn replenish_opks(&mut self, count: u32) -> Vec<OneTimePreKey> {
@@ -173,13 +240,6 @@ impl IdentityStore {
         new_opks
     }
 
-    pub fn pop_opk(&mut self) -> Option<OneTimePreKey> {
-        if self.opks.is_empty() {
-            None
-        } else {
-            Some(self.opks.remove(0))
-        }
-    }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -192,6 +252,10 @@ pub struct Contact {
     pub ik_dh_pub:   [u8; 32],
     pub nostr_pub:   Option<String>,
     pub added_at:    i64,
+    /// Ed25519 signing key, pinned the first time we fetch this contact's
+    /// prekey bundle. A later bundle with a different key is refused.
+    #[serde(default)]
+    pub ik_sign_pub: Option<[u8; 32]>,
 }
 
 impl Contact {
@@ -255,7 +319,7 @@ impl Store {
         Self::open_at(shadow_dir(), true, &mut prompt_passphrase)
     }
 
-    fn open_at(base: PathBuf, create: bool, pass: PassphraseFn) -> Result<Self> {
+    pub(crate) fn open_at(base: PathBuf, create: bool, pass: PassphraseFn) -> Result<Self> {
         let ks_path = base.join(KEYSTORE_FILE);
         let legacy  = base.join("identity.json").exists();
 
@@ -373,9 +437,14 @@ impl Store {
             .read_enc(&self.base.join("identity.enc"))
             .context("read identity")?
             .ok_or_else(|| anyhow!("identity not found — run `shadow init` first"))?;
-        // Stores created before post-quantum support have an SPK with no
-        // ML-KEM key; add one in place so hybrid handshakes work.
-        if id.identity.upgrade_spk_pq(&mut id.spk) {
+        // In-place upgrades for stores written by earlier versions:
+        //  * an SPK with no ML-KEM key gets one (post-quantum handshakes)
+        //  * a missing Nostr key is generated (signed relay events)
+        //  * retired prekeys past their grace period are dropped
+        let mut changed = id.identity.upgrade_spk_pq(&mut id.spk);
+        changed |= id.ensure_nostr_key();
+        changed |= id.purge_retired(now_unix());
+        if changed {
             self.save_identity(&id)?;
         }
         Ok(id)
@@ -415,6 +484,33 @@ impl Store {
         self.write_enc(&self.session_path(contact), state)
     }
 
+    /// Remove a session (used to roll back a handshake whose first message
+    /// could not be published).
+    pub fn delete_session(&self, contact: &Contact) -> Result<()> {
+        let p = self.session_path(contact);
+        if p.exists() {
+            fs::remove_file(p)?;
+        }
+        Ok(())
+    }
+
+    // ── Seen events ─────────────────────────────────────────
+    //
+    // `recv` re-fetches a window of recent events each run. Remembering the
+    // ids already processed stops us re-processing them (a ratchet message key
+    // can only be used once, so a second decrypt would fail noisily).
+
+    pub fn load_seen(&self) -> Result<Vec<String>> {
+        Ok(self.read_enc(&self.base.join("seen.enc"))?.unwrap_or_default())
+    }
+
+    pub fn save_seen(&self, mut seen: Vec<String>) -> Result<()> {
+        if seen.len() > SEEN_CAP {
+            seen.drain(..seen.len() - SEEN_CAP);
+        }
+        self.write_enc(&self.base.join("seen.enc"), &seen)
+    }
+
     // ── Messages ────────────────────────────────────────────
 
     fn messages_path(&self, contact: &Contact) -> PathBuf {
@@ -452,7 +548,7 @@ mod tests {
     }
 
     fn contact(n: u8) -> Contact {
-        Contact { name: format!("c{n}"), ik_dh_pub: [n; 32], nostr_pub: None, added_at: 1 }
+        Contact { name: format!("c{n}"), ik_dh_pub: [n; 32], nostr_pub: None, added_at: 1, ik_sign_pub: None }
     }
 
     fn all_files(dir: &Path) -> Vec<PathBuf> {
@@ -601,6 +697,71 @@ mod tests {
         // and the bundle verifies as hybrid
         let b = up.identity.build_bundle(&up.spk, None);
         crate::crypto::identity::verify_bundle(&b, true).unwrap();
+    }
+
+    #[test]
+    fn new_identity_has_a_valid_nostr_key() {
+        let id = IdentityStore::new();
+        let (sk, pk) = id.nostr_keys().unwrap();
+        assert_eq!(crate::transport::nostr::nostr_pub_from_priv(&sk).unwrap(), pk);
+    }
+
+    #[test]
+    fn store_without_nostr_key_gets_one_on_load() {
+        let d = tempfile::tempdir().unwrap();
+        let s = open(d.path(), true, PASS).unwrap();
+        let mut id = IdentityStore::new();
+        id.nostr_priv = None;
+        id.nostr_pub = None;
+        assert!(id.nostr_keys().is_err());
+        s.write_enc(&s.base.join("identity.enc"), &id).unwrap();
+
+        let up = s.load_identity().unwrap();
+        up.nostr_keys().unwrap();
+        // persisted: stable across loads
+        assert_eq!(s.load_identity().unwrap().nostr_pub, up.nostr_pub);
+    }
+
+    #[test]
+    fn rotated_spk_is_kept_for_the_grace_period_only() {
+        let mut id = IdentityStore::new();
+        let old_id = id.spk.id;
+        id.rotate_spk();
+        assert_ne!(id.spk.id, old_id);
+        let old = id.find_spk(old_id).expect("old SPK retained after rotation");
+        assert_eq!(old.pq_priv.len(), 64, "retained SPK keeps its ML-KEM key");
+        assert!(id.find_spk(id.spk.id).is_some());
+        assert!(id.find_spk(9999).is_none());
+
+        // still inside the grace window
+        assert!(!id.purge_retired(now_unix() + SPK_GRACE_SECS - 60));
+        assert!(id.find_spk(old_id).is_some());
+        // past it
+        assert!(id.purge_retired(now_unix() + SPK_GRACE_SECS + 60));
+        assert!(id.find_spk(old_id).is_none());
+    }
+
+    #[test]
+    fn one_time_prekeys_are_single_use() {
+        let mut id = IdentityStore::new();
+        let first = id.opks[0].id;
+        let n = id.opks.len();
+        assert!(id.consume_opk(first).is_some());
+        assert!(id.consume_opk(first).is_none(), "second use must fail");
+        assert_eq!(id.opks.len(), n - 1);
+    }
+
+    #[test]
+    fn seen_set_roundtrips_and_is_capped() {
+        let d = tempfile::tempdir().unwrap();
+        let s = open(d.path(), true, PASS).unwrap();
+        assert!(s.load_seen().unwrap().is_empty());
+        let ids: Vec<String> = (0..SEEN_CAP + 10).map(|i| format!("id{i}")).collect();
+        s.save_seen(ids).unwrap();
+        let seen = s.load_seen().unwrap();
+        assert_eq!(seen.len(), SEEN_CAP);
+        assert_eq!(seen.last().unwrap(), &format!("id{}", SEEN_CAP + 9), "newest kept");
+        assert_eq!(seen.first().unwrap(), "id10", "oldest dropped");
     }
 
     #[test]

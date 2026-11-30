@@ -70,6 +70,75 @@ pub struct InitialMessage {
     pub pq_ct:        Vec<u8>,
 }
 
+impl InitialMessage {
+    /// Binary wire format, byte-for-byte compatible with
+    /// `InitialMessage.serialize()` in core/x3dh.py (see PROTOCOL 7.3):
+    ///
+    /// ik_pub(32) ek_pub(32) spk_id(4) has_opk(1) opk_id(4) pq_len(4) pq_ct
+    /// hdr_len(4) header ct_len(4) ciphertext        (integers big-endian)
+    pub fn serialize(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(85 + self.pq_ct.len() + self.header_bytes.len() + self.ciphertext.len());
+        v.extend_from_slice(&self.ik_pub);
+        v.extend_from_slice(&self.ek_pub);
+        v.extend_from_slice(&self.spk_id.to_be_bytes());
+        v.push(if self.opk_id.is_some() { 1 } else { 0 });
+        v.extend_from_slice(&self.opk_id.unwrap_or(0xFFFF_FFFF).to_be_bytes());
+        v.extend_from_slice(&(self.pq_ct.len() as u32).to_be_bytes());
+        v.extend_from_slice(&self.pq_ct);
+        v.extend_from_slice(&(self.header_bytes.len() as u32).to_be_bytes());
+        v.extend_from_slice(&self.header_bytes);
+        v.extend_from_slice(&(self.ciphertext.len() as u32).to_be_bytes());
+        v.extend_from_slice(&self.ciphertext);
+        v
+    }
+
+    /// Parse the wire format. Every length is bounds-checked against the
+    /// remaining buffer; hostile input returns an error, never panics.
+    pub fn deserialize(data: &[u8]) -> Result<Self> {
+        struct Cur<'a>(&'a [u8]);
+        impl<'a> Cur<'a> {
+            fn take(&mut self, n: usize, what: &str) -> Result<&'a [u8]> {
+                if n > self.0.len() {
+                    bail!("InitialMessage truncated at {what}: need {n}, have {}", self.0.len());
+                }
+                let (a, b) = self.0.split_at(n);
+                self.0 = b;
+                Ok(a)
+            }
+            fn u32(&mut self, what: &str) -> Result<u32> {
+                Ok(u32::from_be_bytes(self.take(4, what)?.try_into().unwrap()))
+            }
+        }
+        let mut c = Cur(data);
+        let ik_pub: [u8; 32] = c.take(32, "ik_pub")?.try_into().unwrap();
+        let ek_pub: [u8; 32] = c.take(32, "ek_pub")?.try_into().unwrap();
+        let spk_id = c.u32("spk_id")?;
+        let has_opk = c.take(1, "has_opk")?[0] == 1;
+        let opk_raw = c.u32("opk_id")?;
+        let pq_len = c.u32("pq_len")? as usize;
+        if pq_len != 0 && pq_len != super::pq::PQ_CT_LEN {
+            bail!("InitialMessage pq_ct length {pq_len} invalid (expected 0 or {})", super::pq::PQ_CT_LEN);
+        }
+        let pq_ct = c.take(pq_len, "pq_ct")?.to_vec();
+        let hdr_len = c.u32("hdr_len")? as usize;
+        let header_bytes = c.take(hdr_len, "header")?.to_vec();
+        let ct_len = c.u32("ct_len")? as usize;
+        let ciphertext = c.take(ct_len, "ciphertext")?.to_vec();
+        if !c.0.is_empty() {
+            bail!("InitialMessage has {} trailing bytes", c.0.len());
+        }
+        Ok(InitialMessage {
+            ik_pub,
+            ek_pub,
+            spk_id,
+            opk_id: if has_opk { Some(opk_raw) } else { None },
+            header_bytes,
+            ciphertext,
+            pq_ct,
+        })
+    }
+}
+
 // ─────────────────────────────────────────────────────────────
 // Sender (Alice)
 // ─────────────────────────────────────────────────────────────
@@ -363,8 +432,44 @@ mod tests {
             header_bytes: hx(&im["header_bytes"]), ciphertext: hx(&im["ciphertext"]),
             pq_ct,
         };
+        // Python's binary wire format parses here and re-serializes byte-for-byte
+        let wire = hx(&im["wire"]);
+        assert_eq!(InitialMessage::deserialize(&wire).unwrap().serialize(), wire);
+        assert_eq!(msg.serialize(), wire, "rust and python serialise identically");
+
         let (pt, _) = x3dh_receive(&bob, &spk, Some(&opk), &msg, &hx(&v["ad"]), false)
             .expect("rust must decrypt python's hybrid message");
         assert_eq!(String::from_utf8(pt).unwrap(), v["plaintext"].as_str().unwrap());
+    }
+
+    #[test]
+    fn initial_message_wire_roundtrip_and_hostile_input() {
+        let w = world();
+        let (init, _) = x3dh_send(&w.alice, &w.bundle, b"x", AD, false).unwrap();
+        let wire = init.serialize();
+        let back = InitialMessage::deserialize(&wire).unwrap();
+        assert_eq!(back.serialize(), wire);
+        assert_eq!(back.opk_id, init.opk_id);
+        assert_eq!(back.pq_ct, init.pq_ct);
+
+        // classical (no OPK) round trip
+        let no_opk = InitialMessage { opk_id: None, ..init.clone() };
+        assert_eq!(InitialMessage::deserialize(&no_opk.serialize()).unwrap().opk_id, None);
+
+        // every truncation is an error, never a panic
+        for n in 0..wire.len() {
+            assert!(InitialMessage::deserialize(&wire[..n]).is_err(), "len {n}");
+        }
+        // trailing garbage
+        let mut extra = wire.clone();
+        extra.push(0);
+        assert!(InitialMessage::deserialize(&extra).is_err());
+        // hostile pq_len
+        let off = 32 + 32 + 4 + 1 + 4;
+        for bad in [PQ_CT_LEN as u32 + 1, u32::MAX] {
+            let mut h = wire.clone();
+            h[off..off + 4].copy_from_slice(&bad.to_be_bytes());
+            assert!(InitialMessage::deserialize(&h).is_err());
+        }
     }
 }

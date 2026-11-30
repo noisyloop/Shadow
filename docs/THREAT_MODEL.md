@@ -124,6 +124,8 @@ A compromised prekey server can:
 - Substitute a malicious OPK. The attacker does not know the private key of the substituted OPK, so DH4 produces the wrong value, SK is wrong, and the initial message fails to decrypt. This reveals the substitution to Bob.
 - Substitute the entire bundle with a different identity. This is the key-substitution attack against first contact, described in Section 5.
 
+**CLI over Nostr (no prekey server).** The CLI publishes bundles as signed replaceable Nostr events (PROTOCOL 6.7), which changes this picture: a relay cannot forge a bundle (BIP340 signature), the bundle's identity key must match the key the contact was added with, and the signing key is pinned on first fetch. What remains is withholding and **replay of an old bundle**, which fails at handshake time once the old SPK is deleted (detectable, not silent). Two senders may pick the same one-time prekey from the published pool; the second must retry.
+
 ### 2.8 Metadata Leakage via Nostr Event Structure
 
 Each Nostr event includes the sender's Nostr pubkey and the recipient's Nostr pubkey in the tags field. A global observer who can correlate Nostr pubkeys across relays can construct a social graph based on communication patterns, without reading any message content.
@@ -494,3 +496,17 @@ The current implementation does not fully implement this. It is tracked as a req
 - *No identity-key post-quantum signatures.* Ed25519 signatures (SPK, PQ key, sender certificate) are classical. A quantum adversary could forge them in the future, which affects authentication of *new* sessions after such a break but not the confidentiality of already-recorded hybrid sessions.
 
 **Mitigation planned:** One-time PQ prekeys; a post-quantum ratchet component (periodic KEM re-key); post-quantum signatures (ML-DSA) for identity authentication.
+
+### 8.12 CLI Transport Without Sealed Sender
+
+**Current state:** The CLI carries messages in plain signed kind-14 events (PROTOCOL 6.8). Sealed sender exists only in the Python reference implementation.
+
+**Impact:** The relay and anyone watching it learn who talks to whom (sender and recipient Nostr keys), when, and message sizes. On the *first* message of a session the relay also sees the sender's Shadow identity key inside the `INITIAL` frame, which links a Nostr key to a Shadow identity. Message contents remain protected. Use a distinct Nostr key per contact for stronger unlinkability (not yet supported by the CLI) and Tor/VPN for network-level metadata (Section 2.3).
+
+**Also note:**
+- Events are authenticated (BIP340 signature, verified on receive) but not deniable.
+- `recv` and the TUI poll a relay; a relay can delay or withhold messages and can drop selected ones undetected (there are no delivery receipts).
+- The CLI has been tested against a strict local relay only; behaviour on public relays (rate limits, authentication, event-kind policies) is untested.
+- An attacker who steals only a contact's **Nostr key** cannot read messages or start a session in that contact's name: the handshake binds to the identity key through `DH2 = DH(EK, IK_B)`, which needs the identity *private* key, and an `INITIAL` must carry the identity key the contact was added with. They can still disrupt: withhold or replay old bundles, publish a bundle that makes handshakes fail, or send validly signed events that fail to decrypt (reported as warnings). Recovery is to generate a new Nostr key and re-add the contact.
+
+**Mitigation planned:** port sealed sender to Rust; per-contact Nostr keys; delivery receipts.

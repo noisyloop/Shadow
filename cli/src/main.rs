@@ -2,7 +2,9 @@
 //! No phone number. No central identity authority.
 
 mod commands;
+mod prekeys;
 mod crypto;
+mod messaging;
 mod store;
 mod transport;
 mod tui;
@@ -55,14 +57,14 @@ enum Commands {
         relay: Option<String>,
     },
 
-    /// Poll for new incoming messages from a Nostr relay
+    /// Fetch, verify and decrypt new messages from a Nostr relay
     Recv {
         /// Override default relay URL
         #[arg(long)]
         relay: Option<String>,
-        /// Seconds to wait for messages before exiting (default: 10)
-        #[arg(long, default_value_t = 10)]
-        timeout: u64,
+        /// How far back to look for messages, in hours (already-read messages are skipped)
+        #[arg(long, default_value_t = 168)]
+        since_hours: u64,
     },
 
     /// Key management subcommands
@@ -80,6 +82,12 @@ enum KeyAction {
     Rotate,
     /// Change the passphrase protecting the local store
     Passwd,
+    /// Publish your prekey bundle so contacts can start a session with you
+    Publish {
+        /// Nostr relay URL (default: wss://relay.damus.io)
+        #[arg(long)]
+        relay: Option<String>,
+    },
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -103,14 +111,15 @@ async fn main() -> Result<()> {
             commands::send::run(&contact, message.as_deref(), relay.as_deref()).await?;
         }
 
-        Commands::Recv { relay, timeout } => {
-            commands::recv::run(relay.as_deref(), timeout).await?;
+        Commands::Recv { relay, since_hours } => {
+            commands::recv::run(relay.as_deref(), since_hours).await?;
         }
 
         Commands::Key { action } => match action {
             KeyAction::Show   => commands::key::show()?,
             KeyAction::Rotate => commands::key::rotate()?,
             KeyAction::Passwd => commands::key::passwd()?,
+            KeyAction::Publish { relay } => commands::key::publish(relay.as_deref()).await?,
         },
     }
 

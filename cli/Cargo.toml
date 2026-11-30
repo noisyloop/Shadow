@@ -35,6 +35,7 @@ zeroize       = { version = "1", features = ["derive"] }
 argon2        = "0.5"            # Argon2id passphrase KDF (at-rest store)
 chacha20poly1305 = "0.10"        # XChaCha20-Poly1305 (at-rest store)
 rpassword     = "7"              # passphrase prompt without echo
+k256          = { version = "0.13", default-features = false, features = ["schnorr", "std"] }  # BIP340 Schnorr (Nostr event signing)
 ml-kem        = { version = "0.3", features = ["getrandom", "zeroize"] }  # ML-KEM-768 (FIPS 203) hybrid PQ key agreement
 
 # Transport (Nostr WebSocket)
