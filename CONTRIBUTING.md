@@ -499,7 +499,6 @@ The Shadow roadmap is maintained in the repository `README.md`. The current stat
 Phase 6 hardening targets include:
 - Independent cryptographic audit of the full protocol stack.
 - Post-quantum migration: ML-KEM (CRYSTALS-Kyber, FIPS 203) for X3DH key encapsulation.
-- Encrypted at-rest session storage (Argon2id key derivation).
 - OPK replenishment signaling.
 - Header encryption (Signal Double Ratchet §3.8).
 - Message replay protection.

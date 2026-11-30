@@ -806,7 +806,28 @@ Recipient:
 
 ### 9.3 Session Storage
 
-The ratchet state must be persisted between messages. In the current CLI implementation, state is serialized to JSON and stored at `~/.shadow/sessions/<contact_ik_pub_hex>.json`. This file is not encrypted at rest in the current version. Future versions will encrypt the session store with a device-level key derived from a user passphrase via Argon2id.
+The ratchet state must be persisted between messages. The CLI serializes state to JSON and stores it encrypted at `~/.shadow/sessions/<contact_ik_pub_hex>.enc`. All other local data (identity keys, OPK pool, Nostr key, contacts, message history) is stored the same way.
+
+**At-rest encryption (CLI).**
+
+```
+KEK        = Argon2id(passphrase, salt[16], m=65536 KiB, t=3, p=4) -> 32 bytes
+master     = 32 random bytes (OsRng)
+keystore   = XChaCha20-Poly1305(KEK, nonce[24], master,
+                                aad = "shadow-keystore-v1" || version || m || t || p || salt)
+file blob  = "SHDWv1" || nonce[24] || XChaCha20-Poly1305(master, nonce, plaintext,
+                                aad = "SHDWv1" || relative_path) || tag[16]
+```
+
+* The master key is wrapped, not derived, so the passphrase can change (`shadow key passwd`) without re-encrypting files.
+* The 192-bit random nonce makes nonce collision negligible even though files are rewritten on every message.
+* The relative path is authenticated, so a blob cannot be moved to a different file slot.
+* KDF parameters in `keystore.json` are authenticated and bounded on load.
+* Files are written atomically (temp + fsync + rename) with mode 0600; the directory is 0700. Secrets are zeroized after use.
+* Stores from earlier versions (plaintext `.json`) are encrypted automatically on first unlock; the plaintext originals are overwritten then deleted (best effort; not guaranteed on SSD / copy-on-write filesystems).
+* `SHADOW_PASSPHRASE` may supply the passphrase non-interactively. It is visible to same-user processes; prefer the prompt.
+
+The mobile app relies on the platform secure store (Keychain / Keystore) and is unchanged.
 
 ### 9.4 Session Teardown
 
