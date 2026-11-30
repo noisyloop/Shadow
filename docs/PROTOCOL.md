@@ -1,7 +1,7 @@
 # Shadow Protocol Specification
 
-**Version:** 0.1 (Research Draft)
-**Date:** 2026-03-14
+**Version:** 0.2 (Research Draft) — hybrid post-quantum key agreement
+**Date:** 2026-11-30
 **Status:** Pre-audit. Suitable for cryptographic review.
 
 ---
@@ -11,7 +11,7 @@
 1. [Overview and Design Goals](#1-overview-and-design-goals)
 2. [Cryptographic Primitives](#2-cryptographic-primitives)
 3. [Key Types and Identity Model](#3-key-types-and-identity-model)
-4. [X3DH: Initial Key Agreement](#4-x3dh-initial-key-agreement)
+4. [X3DH: Initial Key Agreement](#4-x3dh-initial-key-agreement) (incl. 4.6 hybrid post-quantum)
 5. [Double Ratchet: Session Encryption](#5-double-ratchet-session-encryption)
 6. [Sealed Sender](#6-sealed-sender)
 7. [Message Wire Formats](#7-message-wire-formats)
@@ -45,7 +45,9 @@ Shadow deliberately does not provide:
 - Anonymity at the network layer (no onion routing in this version).
 - Group messaging (out of scope for v0.1).
 - Deniability beyond what the Double Ratchet naturally provides.
-- Post-quantum security (tracked as Phase 6 work; planned migration to ML-KEM).
+- Post-quantum *break-in recovery*. Initial key agreement and the sealed-sender layer are hybrid post-quantum (Section 4.6), but the per-message DH ratchet remains X25519-only, so recovery after a compromise relies on classical assumptions. See THREAT_MODEL 8.11.
+
+**Version history.** v0.2 adds the ML-KEM-768 hybrid to X3DH and sealed sender. It is a **breaking wire-format change**: v0.1 `InitialMessage`s and sealed blobs are not accepted (no classical fallback by default; see Section 4.6.3). Existing ratchet sessions keep working; only new sessions and the outer envelope change.
 
 ---
 
@@ -58,6 +60,7 @@ Shadow deliberately does not provide:
 | Diffie-Hellman | X25519 | 255-bit curve, 32-byte keys | Constant-time, cofactor-safe, fast; standard for Noise/Signal |
 | Identity signatures | Ed25519 | RFC 8032, 32-byte keys, 64-byte sigs | Widely reviewed; deterministic signing prevents nonce reuse |
 | Key derivation (root/chain) | HKDF-SHA256 | 64-byte output, split to 2x32 | NIST-approved; PRF security under standard assumptions |
+| Post-quantum KEM | ML-KEM-768 (FIPS 203) | 1184-byte encapsulation key, 1088-byte ciphertext, 32-byte secret; private key stored as 64-byte seed | NIST-standardised lattice KEM; hybridised with X25519 so security holds if either is broken |
 | Symmetric encryption | AES-256-GCM | 256-bit key, 96-bit random nonce, 128-bit tag | NIST FIPS 197 + SP 800-38D; hardware acceleration on all target platforms |
 | Chain ratchet | HMAC-SHA256 | NIST FIPS 198-1 | PRF with key separation via distinct 1-byte input constants |
 | Transport signatures | Schnorr/secp256k1 | BIP340, x-only pubkeys | Nostr compatibility; Nostr identity is separate from Shadow identity |
@@ -134,6 +137,14 @@ mk     = HMAC-SHA256(key=ck, msg=b"\x02")
 
 The 1-byte input constants `0x01` and `0x02` provide domain separation between the next chain key and the message key derived from the same chain key. This matches the Signal Double Ratchet specification Section 2.2.
 
+### 2.7 ML-KEM-768
+
+ML-KEM-768 (FIPS 203, formerly Kyber-768) is a key-encapsulation mechanism designed to resist quantum attack. It is used **only in combination with X25519**, never alone: both shared secrets feed the same HKDF, so an attacker must break *both* to recover a key. This protects recorded traffic against "harvest now, decrypt later" by a future quantum computer, while a flaw found in the (younger) lattice scheme cannot weaken the classical guarantee.
+
+* `Encaps(ek) -> (ss[32], ct[1088])`; `Decaps(dk, ct) -> ss[32]`. Decapsulation uses *implicit rejection*: a malformed or foreign ciphertext yields an unrelated secret rather than an error, so the failure surfaces as an AEAD authentication failure.
+* The private key is stored as its 64-byte seed `(d || z)` and re-expanded on use. A seed produces byte-identical public keys in all three implementations (checked by the interop vector, Section 4.6.5).
+* Implementations: Python `cryptography` (OpenSSL), Rust `ml-kem` (RustCrypto), TypeScript `@noble/post-quantum`. The Rust and TypeScript libraries have not been independently audited; see THREAT_MODEL 8.9.
+
 ---
 
 ## 3. Key Types and Identity Model
@@ -154,17 +165,20 @@ These keys are generated once and stored on-device. They are the user's persiste
 
 ### 3.2 Signed Pre-Key (SPK)
 
-A medium-term X25519 keypair, signed by the identity signing key. Rotated weekly (see Section 8).
+A medium-term X25519 keypair, signed by the identity signing key, plus an ML-KEM-768 keypair that rotates with it. Rotated weekly (see Section 8).
 
 ```
 SignedPreKey:
-  id         uint32       monotonically increasing identifier
-  priv_key   [32 bytes]   X25519 private key (never leaves device)
-  pub_key    [32 bytes]   X25519 public key (published in bundle)
-  signature  [64 bytes]   Ed25519 signature of pub_key by ik_sign_priv
+  id            uint32       monotonically increasing identifier
+  priv_key      [32 bytes]   X25519 private key (never leaves device)
+  pub_key       [32 bytes]   X25519 public key (published in bundle)
+  signature     [64 bytes]   Ed25519 signature of pub_key by ik_sign_priv
+  pq_priv       [64 bytes]   ML-KEM-768 seed (never leaves device)
+  pq_pub        [1184 bytes] ML-KEM-768 encapsulation key (published in bundle)
+  pq_signature  [64 bytes]   Ed25519 signature of ("ShadowPQSPKv1" || pub_key || pq_pub)
 ```
 
-The signature covers exactly `pub_key` (32 bytes). Verifiers check `Ed25519_verify(ik_sign_pub, pub_key, signature)` before using the bundle.
+The classical signature covers exactly `pub_key` (32 bytes), unchanged from v0.1. The PQ signature covers a domain-separated body that includes **both** `pub_key` and `pq_pub`: it authenticates the KEM key *and* binds it to this specific X25519 SPK, so a PQ key/signature pair cannot be replayed under a different SPK, and an SPK signature cannot be mistaken for a PQ signature. Verifiers check both before using the bundle.
 
 ### 3.3 One-Time Pre-Keys (OPK)
 
@@ -194,6 +208,8 @@ PreKeyBundle:
   spk_signature     [64 bytes]           Ed25519(ik_sign_priv, spk_public)
   opk_id            uint32 or absent     OPK identifier, if one is attached
   opk_public        [32 bytes] or absent OPK public key
+  pq_public         [1184 bytes]         ML-KEM-768 encapsulation key (hybrid; required by default)
+  pq_signature      [64 bytes]           Ed25519(ik_sign_priv, "ShadowPQSPKv1" || spk_public || pq_public)
 ```
 
 The server stores the bundle without an attached OPK and dynamically attaches one OPK from the device's pool on each fetch request, then removes that OPK from the pool.
@@ -221,11 +237,14 @@ Input:
 
 Steps:
 
-1. Verify SPK signature:
+1. Verify signatures:
    Ed25519_verify(bob_bundle.identity_sign_key,
                   bob_bundle.spk_public,
                   bob_bundle.spk_signature)
-   Abort if verification fails.
+   Ed25519_verify(bob_bundle.identity_sign_key,
+                  "ShadowPQSPKv1" || bob_bundle.spk_public || bob_bundle.pq_public,
+                  bob_bundle.pq_signature)
+   Abort if either fails, or if pq_public is absent (see 4.6.3).
 
 2. Generate ephemeral key:
    EK_A = X25519_generate()
@@ -237,8 +256,9 @@ Steps:
    DH4 = X25519(EK_A.priv,        bob_bundle.opk_public)    // one-time forward secrecy
          (DH4 included only if bob_bundle.opk_public is present)
 
-4. Derive shared secret:
-   SK = KDF_X3DH(DH1, DH2, DH3[, DH4])
+4. Encapsulate and derive shared secret (hybrid, Section 4.6):
+   (SS_pq, pq_ct) = ML-KEM-768.Encaps(bob_bundle.pq_public)
+   SK = KDF_X3DH_PQ(DH1, DH2, DH3[, DH4], SS_pq, pq_public, pq_ct)
 
 5. Initialize Double Ratchet:
    alice_state = RatchetInitAlice(SK, bob_bundle.spk_public)
@@ -252,6 +272,7 @@ Output:
     ek_pub:       EK_A.pub,
     spk_id:       bob_bundle.spk_id,
     opk_id:       bob_bundle.opk_id (or absent),
+    pq_ct:        pq_ct (1088 bytes),
     header_bytes: header.serialize(),
     ciphertext:   ct,
   }
@@ -285,8 +306,10 @@ Steps:
    DH3 = X25519(spk.priv,         msg.ek_pub)   // SPK_B <-> EK_A
    DH4 = X25519(opk.priv,         msg.ek_pub)   // OPK_B <-> EK_A (if opk != None)
 
-2. Derive shared secret:
-   SK = KDF_X3DH(DH1, DH2, DH3[, DH4])
+2. Reject if msg.pq_ct is absent (unless classical is explicitly allowed, 4.6.3).
+   Decapsulate and derive shared secret:
+   SS_pq = ML-KEM-768.Decaps(spk.pq_priv, msg.pq_ct)
+   SK = KDF_X3DH_PQ(DH1, DH2, DH3[, DH4], SS_pq, spk.pq_pub, msg.pq_ct)
 
 3. Initialize Double Ratchet:
    bob_state = RatchetInitBob(SK, spk_pair=(spk.priv, spk.pub))
@@ -327,6 +350,46 @@ AD = alice.ik_dh_pub || bob.identity_key
 ```
 
 This binds the AEAD to the identity of both parties, preventing key-substitution attacks against the initial message.
+
+### 4.6 Hybrid Post-Quantum Key Agreement (X25519 + ML-KEM-768)
+
+Modelled on Signal's PQXDH. X3DH as described above is unchanged except that Alice also encapsulates to Bob's ML-KEM-768 prekey and the KEM secret is mixed into the key derivation.
+
+#### 4.6.1 Hybrid KDF
+
+```
+IKM  = F || DH1 || DH2 || DH3 [|| DH4] || SS_pq
+INFO = b"ShadowX3DH-PQ1" || SHA256(pq_pub) || SHA256(pq_ct)
+SALT = b"\x00" * 32
+
+PRK  = HMAC-SHA256(key=SALT, msg=IKM)               (HKDF-Extract)
+SK   = HKDF-Expand(PRK, INFO, L=32)
+```
+
+* `SS_pq` is appended after the DH outputs, so SK depends on every input.
+* The distinct `INFO` label guarantees a hybrid SK can never equal a classical SK derived from the same DH outputs.
+* Hashing the KEM public key and ciphertext into `INFO` binds SK to the exact PQ key and encapsulation used, so tampering with either changes SK and decryption fails.
+* The classical KDF (Section 4.4) is unchanged and used only when classical mode is explicitly allowed.
+
+#### 4.6.2 Security argument
+
+SK is an HKDF output over both the DH outputs and `SS_pq`. Recovering SK requires recovering the X25519-derived DH values **and** `SS_pq`: an adversary with a quantum computer who can compute discrete logs but not break ML-KEM-768 still lacks `SS_pq`; one who breaks ML-KEM-768 but not X25519 still lacks the DH outputs. Because the root key of the Double Ratchet is initialised from SK, every later chain and message key inherits this protection (later DH ratchet steps only add entropy). This gives confidentiality against harvest-now-decrypt-later for the whole session. It does **not** give post-quantum break-in recovery (Section 1, THREAT_MODEL 8.11).
+
+#### 4.6.3 Downgrade protection
+
+A prekey server is untrusted and could strip the PQ key from a bundle to force a classical handshake. Therefore:
+
+* Alice **rejects** a bundle with no `pq_public`/`pq_signature` unless the caller explicitly opts in (`allow_classical`).
+* Bob **rejects** an `InitialMessage` with no `pq_ct` unless he explicitly opts in. An attacker who strips `pq_ct` from an in-flight hybrid message cannot succeed even where classical is allowed: Alice derived SK with `SS_pq`, so Bob's classical SK differs and AEAD verification fails.
+* Classical mode exists only for migrating legacy peers and is off by default in all three implementations.
+
+#### 4.6.4 Prekey handling
+
+The ML-KEM key is a *signed* prekey that rotates with the X25519 SPK (Section 8.1) and is deleted with it after the grace period. There are no one-time PQ prekeys in this version, so a PQ key is reusable by multiple initiators during its rotation window (like Signal's "last-resort" key). Stores created before v0.2 are upgraded in place: the existing SPK keeps its id and X25519 key and gains a freshly generated, freshly signed ML-KEM key on next load (Rust CLI, mobile).
+
+#### 4.6.5 Interoperability vector
+
+`tests/vectors/pq_x3dh_v1.json` (generated by `tests/vectors/gen_pq_vectors.py`) contains Bob's keys, a bundle, and a real hybrid `InitialMessage` produced by the Python reference. The Python, Rust and TypeScript test suites each load it as Bob and must (1) verify the Ed25519 signatures including the PQ signed body, (2) derive the identical SK from the recorded DH outputs and KEM secret, (3) reproduce the same ML-KEM public key from the seed, and (4) decrypt the message.
 
 ---
 
@@ -520,7 +583,7 @@ The sealed sender envelope has two layers:
 ```
 Outer envelope (visible to relay):
   recipient_key_hint    8 bytes hex (first 8 bytes of recipient IK DH pub)
-  sealed_blob           opaque bytes (ECIES-encrypted, described below)
+  sealed_blob           opaque bytes (hybrid X25519 + ML-KEM-768 ECIES, described below)
 
 Inner payload (inside sealed_blob, visible only to recipient):
   sender_certificate    authenticates the sender to the recipient
@@ -550,39 +613,48 @@ Certificate TTL is 24 hours (`CERT_TTL_SECONDS = 86400`). The recipient verifies
 1. The current time is before `expires_at`.
 2. The Ed25519 signature over the signed body is valid under `sender_sign_pub`.
 
-### 6.3 ECIES Encryption of the Sealed Blob
+### 6.3 Hybrid ECIES Encryption of the Sealed Blob (v2)
+
+The sealed blob is encrypted to the recipient with **both** their identity DH key (X25519) and their current PQ signed prekey (ML-KEM-768). Both secrets feed the KDF, so the sender's identity stays hidden unless both are broken. Only this v2 format is accepted; there is no classical fallback (a downgrade would expose sender identity to harvest-now-decrypt-later).
 
 ```
-ECIES_Encrypt(recipient_ik_dh_pub, plaintext):
+HybridECIES_Encrypt(recipient_ik_dh_pub, recipient_pq_pub, recipient_spk_id, plaintext):
 
   1. EPH = X25519_generate()
-  2. shared  = X25519(EPH.priv, recipient_ik_dh_pub)
-  3. enc_key = HKDF-SHA256(
-         salt=EPH.pub,
-         ikm=shared,
-         info=b"ShadowSealedSender",
-         length=32
+  2. ss_dh = X25519(EPH.priv, recipient_ik_dh_pub)
+  3. (ss_pq, pq_ct) = ML-KEM-768.Encaps(recipient_pq_pub)
+  4. enc_key = HKDF-SHA256(
+         salt = EPH.pub || pq_ct,
+         ikm  = ss_dh || ss_pq,
+         info = b"ShadowSealedSender-PQ1",
+         length = 32
      )
-  4. nonce = random(12)
-  5. ct    = AES256GCM_Encrypt(key=enc_key, nonce=nonce, pt=plaintext, aad=None)
+  5. header = b"SHSS\x02" || EPH.pub (32) || BE32(recipient_spk_id) || pq_ct (1088)
+  6. nonce  = random(12)
+  7. ct     = AES256GCM_Encrypt(key=enc_key, nonce=nonce, pt=plaintext, aad=header)
 
-  Output: EPH.pub (32) || nonce (12) || ct || tag (16)
+  Output: header || nonce (12) || ct || tag (16)
 ```
 
 ```
-ECIES_Decrypt(recipient_ik_dh_priv, blob):
+HybridECIES_Decrypt(recipient_ik_dh_priv, pq_keys, blob):
 
-  EPH_pub = blob[0:32]
-  nonce   = blob[32:44]
-  ct      = blob[44:]
+  require blob[0:5] == b"SHSS\x02"            (otherwise reject: unsupported version)
+  EPH_pub = blob[5:37];  spk_id = BE32(blob[37:41]);  pq_ct = blob[41:1129]
+  header  = blob[0:1129];  nonce = blob[1129:1141];  ct = blob[1141:]
 
-  shared  = X25519(recipient_ik_dh_priv, EPH_pub)
-  enc_key = HKDF-SHA256(salt=EPH_pub, ikm=shared,
-                        info=b"ShadowSealedSender", length=32)
-  return AES256GCM_Decrypt(key=enc_key, nonce=nonce, ct=ct, aad=None)
+  pq_seed = pq_keys[spk_id]                    (reject if that prekey is unknown/deleted)
+  ss_dh   = X25519(recipient_ik_dh_priv, EPH_pub)
+  ss_pq   = ML-KEM-768.Decaps(pq_seed, pq_ct)
+  enc_key = HKDF-SHA256(salt=EPH_pub || pq_ct, ikm=ss_dh || ss_pq,
+                        info=b"ShadowSealedSender-PQ1", length=32)
+  return AES256GCM_Decrypt(key=enc_key, nonce=nonce, ct=ct, aad=header)
 ```
 
-Using the ephemeral public key as the HKDF salt binds the derived encryption key to the specific ephemeral key, preventing reuse of a derived key across different ephemeral keys.
+* The whole header (version, ephemeral key, prekey id, KEM ciphertext) is the GCM associated data, so swapping any part of it is detected.
+* `recipient_spk_id` lets the recipient select the matching PQ private key, so a blob addressed to a recently rotated prekey still decrypts during the grace period (Section 8.1). After that prekey is deleted the blob can no longer be opened, which gives the PQ half of this layer forward secrecy.
+* The sender obtains `recipient_pq_pub` and `recipient_spk_id` from the recipient's verified prekey bundle (Section 4.2 step 1).
+* **Size:** the KEM adds about 1.1 KB to every sealed blob (and 1184 + 64 bytes to each prekey bundle). Relays and clients must accept events of at least this size.
 
 ### 6.4 Inner Payload Serialization
 
@@ -599,11 +671,13 @@ All lengths are uint32 big-endian. `cert_bytes` is the serialized `SenderCertifi
 **Seal (sender):**
 
 ```
-SealMessage(sender, recipient_ik_pub, ratchet_state, plaintext, AD):
+SealMessage(sender, recipient_ik_pub, recipient_pq_pub, recipient_spk_id,
+            ratchet_state, plaintext, AD):
   cert          = IssueCertificate(sender)
   (header, ct)  = RatchetEncrypt(ratchet_state, plaintext, AD)
   inner         = PackInner(cert, header, ct)
-  sealed_blob   = ECIES_Encrypt(recipient_ik_pub, inner)
+  sealed_blob   = HybridECIES_Encrypt(recipient_ik_pub, recipient_pq_pub,
+                                      recipient_spk_id, inner)
   hint          = recipient_ik_pub[0:8].hex()
   return SealedEnvelope(recipient_key_hint=hint, sealed_blob=sealed_blob)
 ```
@@ -611,8 +685,8 @@ SealMessage(sender, recipient_ik_pub, ratchet_state, plaintext, AD):
 **Unseal (recipient):**
 
 ```
-UnsealMessage(recipient, ratchet_state, envelope, AD):
-  inner            = ECIES_Decrypt(recipient.ik_dh_priv, envelope.sealed_blob)
+UnsealMessage(recipient, pq_keys, ratchet_state, envelope, AD):
+  inner            = HybridECIES_Decrypt(recipient.ik_dh_priv, pq_keys, envelope.sealed_blob)
   (cert, hdr, ct)  = UnpackInner(inner)
   cert.verify()    // raises on expired or bad signature
   plaintext        = RatchetDecrypt(ratchet_state, hdr, ct, AD)
@@ -671,11 +745,14 @@ Offset   Size     Field
     64      4     spk_id        uint32, Bob's SPK identifier
     68      1     has_opk       0x01 if OPK used, 0x00 otherwise
     69      4     opk_id        uint32, Bob's OPK id (0xFFFFFFFF if none)
-    73      4     hdr_len       uint32, length of header_bytes
-    77   h      header_bytes  serialized ratchet header (normally 40 bytes)
-  77+h      4     ct_len        uint32, length of ciphertext
-  81+h   ct_len   ciphertext    AEAD ciphertext of initial message
-Minimum total: 81 + 40 + 12 + 16 = 149 bytes
+    73      4     pq_len        uint32, 1088 (hybrid) or 0 (classical, legacy only)
+    77   p      pq_ct         ML-KEM-768 ciphertext (p = pq_len)
+  77+p      4     hdr_len       uint32, length of header_bytes
+  81+p   h      header_bytes  serialized ratchet header (normally 40 bytes)
+81+p+h      4     ct_len        uint32, length of ciphertext
+85+p+h  ct_len   ciphertext    AEAD ciphertext of initial message
+Minimum total (hybrid): 85 + 1088 + 40 + 12 + 16 = 1241 bytes
+v0.1 messages (no pq_len field) are not parseable by v0.2; see the version note in Section 1.
 ```
 
 ### 7.4 Sender Certificate (140 bytes fixed)
@@ -702,14 +779,18 @@ Offset             Size      Field
  12+cert+hdr   ct_len        ct_bytes      Double Ratchet ciphertext
 ```
 
-### 7.6 ECIES Sealed Blob
+### 7.6 Hybrid ECIES Sealed Blob (v2)
 
 ```
 Offset  Size      Field
-     0    32      eph_pub     ephemeral X25519 public key
-    32    12      nonce       AES-GCM nonce
-    44  var       ct+tag      AES-256-GCM ciphertext of inner payload, tag appended
-Total: 44 + len(inner) + 16 bytes
+     0     5      magic       b"SHSS\x02" (format version 2)
+     5    32      eph_pub     ephemeral X25519 public key
+    37     4      pq_spk_id   uint32, id of the recipient's PQ signed prekey
+    41  1088      pq_ct       ML-KEM-768 ciphertext
+  1129    12      nonce       AES-GCM nonce
+  1141  var       ct+tag      AES-256-GCM ciphertext of inner payload, tag appended
+Total: 1141 + len(inner) + 16 bytes
+AAD = bytes 0..1129 (everything before the nonce)
 ```
 
 ### 7.7 Sealed Envelope (outer, relay-visible)
@@ -732,11 +813,11 @@ Total: 16 + blob_len bytes
 **Rotation frequency:** Weekly (7 days, target interval).
 
 **Procedure:**
-1. Generate a new X25519 SPK keypair.
-2. Sign the new SPK public key with `ik_sign_priv`.
+1. Generate a new X25519 SPK keypair **and a new ML-KEM-768 keypair**.
+2. Sign the new SPK public key with `ik_sign_priv`, and sign `"ShadowPQSPKv1" || spk_pub || pq_pub` (Section 3.2).
 3. Publish the updated PreKeyBundle to the prekey server.
-4. Retain the old SPK private key for a 48-hour grace period to decrypt in-flight X3DH messages that used the old SPK.
-5. Delete the old SPK private key after the grace period.
+4. Retain the old SPK **and PQ** private keys for a 48-hour grace period to decrypt in-flight X3DH messages and sealed blobs addressed to them (sealed blobs select the key by `pq_spk_id`).
+5. Delete the old SPK and PQ private keys after the grace period.
 
 Frequent rotation limits the window during which a compromised SPK can be used to attack new sessions.
 
@@ -902,7 +983,11 @@ RatchetDecrypt full path:
 
 Recovery requires at most one round-trip after compromise: every reply from the other party includes a new `DHs.pub` in the header, triggering a DH step at the receiver.
 
-### 11.3 OPK Forward Secrecy
+### 11.3 Post-Quantum Confidentiality
+
+Sessions established under v0.2 derive SK from X25519 **and** ML-KEM-768 (Section 4.6). A quantum adversary who records traffic today and later breaks X25519 still cannot compute SK, hence cannot derive any chain or message key. The ML-KEM key is a rotating signed prekey that is deleted after the grace period, so compromise of a device later does not expose past sessions' KEM secrets. Limitations: (a) there is a single PQ prekey per rotation window rather than one-time PQ prekeys, so the PQ half of the handshake has the forward secrecy of a signed (not one-time) prekey; (b) the DH ratchet is not post-quantum, so post-compromise recovery assumes a classical adversary.
+
+### 11.4 OPK Forward Secrecy
 
 With an OPK present during X3DH, SK includes `DH4 = X25519(EK_A, OPK_B)`. An adversary who later compromises `bob.ik_dh_priv` and `spk.priv` cannot compute SK without `opk.priv`, which is deleted after X3DH receive. Sessions established with an OPK are therefore forward-secret with respect to long-term key compromise.
 
@@ -931,3 +1016,7 @@ Without an OPK, SK is computed from DH1, DH2, DH3 only. Compromise of `spk.priv`
 9. Cohn-Gordon, K., Cremers, C., Dowling, B., Garratt, L., and Stebila, D. (2016). **A Formal Security Analysis of the Signal Messaging Protocol.** EuroS&P 2017.
 
 10. fiatjaf et al. **Nostr Protocol.** https://github.com/nostr-protocol/nostr
+
+11. NIST (2024). **FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard.** https://csrc.nist.gov/pubs/fips/203/final
+
+12. Kret, E. and Schmidt, R. (2023). **The PQXDH Key Agreement Protocol.** Signal Messenger. https://signal.org/docs/specifications/pqxdh/

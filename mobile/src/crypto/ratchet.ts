@@ -5,7 +5,7 @@
  *   https://signal.org/docs/specifications/doubleratchet/
  *
  * Primitives:
- *   X25519       — Diffie-Hellman (@noble/curves/x25519)
+ *   X25519       — Diffie-Hellman (@noble/curves/ed25519)
  *   HKDF-SHA256  — KDF root chain (@noble/hashes/hkdf)
  *   HMAC-SHA256  — KDF chain keys (@noble/hashes/hmac)
  *   AES-256-GCM  — AEAD message encryption (Web Crypto SubtleCrypto)
@@ -24,7 +24,7 @@
  *   ratchetDecrypt(state, header, ct, ad)
  */
 
-import { x25519 }    from '@noble/curves/x25519';
+import { x25519 }    from '@noble/curves/ed25519';
 import { sha256 }    from '@noble/hashes/sha256';
 import { hkdf }      from '@noble/hashes/hkdf';
 import { hmac }      from '@noble/hashes/hmac';

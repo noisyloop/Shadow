@@ -97,7 +97,7 @@ Shadow/
 python -m venv .venv
 source .venv/bin/activate       # Windows: .venv\Scripts\activate
 
-pip install cryptography pytest websockets
+pip install "cryptography>=48" pytest websockets   # >=48 needed for ML-KEM-768
 ```
 
 The `cryptography` package (PyCA) is the only cryptographic dependency. It links to OpenSSL or BoringSSL and provides X25519, Ed25519, HKDF-SHA256, and AES-256-GCM. Do not substitute alternative Python cryptography libraries.
@@ -163,6 +163,7 @@ To run individual suites:
 ```bash
 python -m pytest tests/test_ratchet.py -v       # Double Ratchet only
 python -m pytest tests/test_x3dh.py -v          # X3DH only
+python -m pytest tests/test_pq.py -v            # Hybrid post-quantum (X25519 + ML-KEM-768) + interop vector
 python -m pytest tests/test_integration.py -v   # Integration (requires all layers)
 ```
 
@@ -374,8 +375,10 @@ pub fn kdf_rk(root_key: &[u8; 32], dh_out: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
 
 Before opening a PR, verify:
 
-- [ ] All Python tests pass: `python -m pytest tests/ -v` (18/18)
+- [ ] All Python tests pass: `python -m pytest tests/ -v` (all pass)
 - [ ] All Rust tests pass: `cargo test` (cli/)
+- [ ] Mobile crypto tests pass: `npm run test:crypto` (mobile/)
+- [ ] If you changed key agreement or wire formats, regenerate `tests/vectors/pq_x3dh_v1.json` (`python3 tests/vectors/gen_pq_vectors.py`) and confirm Rust and mobile still pass
 - [ ] TypeScript type-checks clean: `npx tsc --noEmit` (mobile/)
 - [ ] No new Rust lint warnings: `cargo clippy -- -D warnings`
 - [ ] Code formatted: `black .` (Python), `cargo fmt` (Rust), `prettier --write .` (TypeScript)
@@ -498,7 +501,6 @@ The Shadow roadmap is maintained in the repository `README.md`. The current stat
 
 Phase 6 hardening targets include:
 - Independent cryptographic audit of the full protocol stack.
-- Post-quantum migration: ML-KEM (CRYSTALS-Kyber, FIPS 203) for X3DH key encapsulation.
 - OPK replenishment signaling.
 - Header encryption (Signal Double Ratchet §3.8).
 - Message replay protection.

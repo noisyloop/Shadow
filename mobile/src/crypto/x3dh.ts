@@ -9,15 +9,21 @@
  *   Alice (sender)   — initiates the session, sends InitialMessage
  *   Bob   (receiver) — derives the same session key from the initial message
  *
+ * Hybrid post-quantum (protocol v0.2, modelled on Signal's PQXDH):
+ *   Bob's signed prekey also carries an ML-KEM-768 key. Alice encapsulates to it
+ *   and mixes the KEM secret into the same HKDF as the DH outputs, so SK stays
+ *   secret unless BOTH X25519 and ML-KEM-768 are broken. Hybrid is mandatory by
+ *   default; a bundle without a PQ key is rejected so a malicious prekey server
+ *   cannot downgrade the handshake. Mirrors core/x3dh.py and cli/src/crypto/x3dh.rs.
+ *
  * Primitives:
- *   DH  : X25519       via @noble/curves/x25519
+ *   DH  : X25519       via @noble/curves/ed25519
  *   Hash: SHA-256      via @noble/hashes/sha256
  *   HKDF: HKDF-SHA-256 via @noble/hashes/hkdf
  *   Sign: ed25519      via @noble/curves/ed25519 (SPK verification)
  */
 
-import { x25519 }     from '@noble/curves/x25519';
-import { ed25519 }    from '@noble/curves/ed25519';
+import { x25519, ed25519 } from '@noble/curves/ed25519';
 import { sha256 }     from '@noble/hashes/sha256';
 import { hkdf }       from '@noble/hashes/hkdf';
 import { randomBytes } from '@noble/hashes/utils';
@@ -25,6 +31,10 @@ import { randomBytes } from '@noble/hashes/utils';
 import {
   fromHex,
   toHex,
+  pqEncapsulate,
+  pqDecapsulate,
+  verifyPqKey,
+  PQ_CT_LEN,
   type DeviceIdentity,
   type SignedPreKey,
   type OneTimePreKey,
@@ -45,6 +55,24 @@ const X3DH_F    = new Uint8Array(32).fill(0xff);
 const X3DH_INFO = new TextEncoder().encode('ShadowX3DH');
 /** Per RFC 5869: empty salt → all-zero salt of hash length */
 const X3DH_SALT = new Uint8Array(32);
+/** Hybrid derivations use a distinct label so classical and hybrid SKs never collide. */
+const X3DH_INFO_PQ = new TextEncoder().encode('ShadowX3DH-PQ1');
+
+/** Options for the handshake. */
+export interface X3DHOptions {
+  /**
+   * Permit a handshake with no post-quantum component (legacy peers).
+   * Off by default so a prekey server / network attacker cannot downgrade.
+   */
+  allowClassical?: boolean;
+}
+
+/** PQ inputs to the hybrid KDF. */
+export interface PqInput {
+  ss: Uint8Array;   // KEM shared secret (32 bytes)
+  pk: Uint8Array;   // KEM public key (1184 bytes)
+  ct: Uint8Array;   // KEM ciphertext (1088 bytes)
+}
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -67,6 +95,10 @@ export interface PreKeyBundle {
   opkId:           number | null;
   /** Optional one-time prekey public; null if no OPK is being used */
   opkPublic:       string | null;  // hex, 64 chars
+  /** ML-KEM-768 encapsulation key (1184 bytes); null for legacy bundles */
+  pqPublic:        string | null;  // hex, 2368 chars
+  /** ed25519 signature over ("ShadowPQSPKv1" || spkPublic || pqPublic) */
+  pqSignature:     string | null;  // hex, 128 chars
 }
 
 /**
@@ -86,6 +118,8 @@ export interface InitialMessage {
   headerBytes: string;   // hex
   /** First encrypted message ciphertext (hex); filled by caller after await */
   ciphertext:  string;   // hex
+  /** ML-KEM-768 ciphertext (1088 bytes, hex). Empty string = classical (legacy). */
+  pqCt:        string;   // hex, 2176 chars or ''
 }
 
 /**
@@ -107,38 +141,62 @@ function dhRaw(privHex: string, pubHex: string): Uint8Array {
 }
 
 /**
- * KDF: HKDF-SHA256(IKM = F||DH1||…||DH4, salt=0x00*32, info='ShadowX3DH')
- * Returns a 32-byte session key.
+ * Classical: HKDF-SHA256(F||DH1||DH2||DH3[||DH4], salt=0x00*32, info='ShadowX3DH')
+ * Hybrid:    HKDF-SHA256(F||DH1||…||DHn||SS_pq, salt=0x00*32,
+ *                        info='ShadowX3DH-PQ1' || SHA256(pq_pub) || SHA256(pq_ct))
+ * Binding the KEM public key and ciphertext into `info` ties SK to the exact
+ * PQ key and encapsulation used. Returns a 32-byte session key.
  */
-function kdfX3DH(dhOutputs: Uint8Array[]): Uint8Array {
-  // IKM = F (32 bytes of 0xFF) || DH1 || DH2 || DH3 [|| DH4]
-  const ikmLen = X3DH_F.length + dhOutputs.reduce((n, d) => n + d.length, 0);
-  const ikm = new Uint8Array(ikmLen);
-  ikm.set(X3DH_F, 0);
-  let offset = X3DH_F.length;
-  for (const d of dhOutputs) {
+/** @internal exported for cross-implementation test vectors */
+export function kdfX3DH(dhOutputs: Uint8Array[], pq?: PqInput): Uint8Array {
+  const parts: Uint8Array[] = [X3DH_F, ...dhOutputs];
+  let info = X3DH_INFO;
+  if (pq) {
+    parts.push(pq.ss);
+    const hp = sha256(pq.pk);
+    const hc = sha256(pq.ct);
+    info = new Uint8Array(X3DH_INFO_PQ.length + hp.length + hc.length);
+    info.set(X3DH_INFO_PQ, 0);
+    info.set(hp, X3DH_INFO_PQ.length);
+    info.set(hc, X3DH_INFO_PQ.length + hp.length);
+  }
+  const ikm = new Uint8Array(parts.reduce((n, d) => n + d.length, 0));
+  let offset = 0;
+  for (const d of parts) {
     ikm.set(d, offset);
     offset += d.length;
   }
-  return hkdf(sha256, ikm, X3DH_SALT, X3DH_INFO, 32);
+  return hkdf(sha256, ikm, X3DH_SALT, info, 32);
 }
 
 // ─── Bundle verification ──────────────────────────────────────────────────────
 
 /**
- * Verify the SPK signature in a PreKeyBundle.
- * Returns true iff the ed25519 signature is valid.
+ * Verify the signatures in a PreKeyBundle.
+ *
+ * - The X25519 SPK signature is always checked.
+ * - A PQ key, if present, must carry a valid signature that also binds it to
+ *   this exact SPK.
+ * - With `requirePq` (default), a bundle with no PQ key is rejected so a
+ *   malicious prekey server cannot force a classical-only handshake.
+ *
+ * Returns true iff the bundle is acceptable under that policy.
  */
-export function verifyBundle(bundle: PreKeyBundle): boolean {
+export function verifyBundle(bundle: PreKeyBundle, requirePq = true): boolean {
   try {
-    return ed25519.verify(
+    const spkOk = ed25519.verify(
       fromHex(bundle.spkSignature),
       fromHex(bundle.spkPublic),
       fromHex(bundle.identitySignKey),
     );
+    if (!spkOk) return false;
   } catch {
     return false;
   }
+  if (!bundle.pqPublic || !bundle.pqSignature) return !requirePq;
+  return verifyPqKey(
+    bundle.identitySignKey, bundle.spkPublic, bundle.pqPublic, bundle.pqSignature,
+  );
 }
 
 // ─── Alice (sender) ───────────────────────────────────────────────────────────
@@ -157,9 +215,15 @@ export function verifyBundle(bundle: PreKeyBundle): boolean {
 export function x3dhSend(
   alice:  DeviceIdentity,
   bundle: PreKeyBundle,
+  opts:   X3DHOptions = {},
 ): X3DHSendResult {
-  if (!verifyBundle(bundle)) {
-    throw new Error('X3DH: SPK signature verification failed — bundle is invalid');
+  const allowClassical = opts.allowClassical ?? false;
+  if (!verifyBundle(bundle, !allowClassical)) {
+    throw new Error(
+      bundle.pqPublic
+        ? 'X3DH: bundle signature verification failed — bundle is invalid'
+        : 'X3DH: bundle has no post-quantum key (possible downgrade) — refusing classical-only handshake',
+    );
   }
 
   // Generate Alice's ephemeral keypair
@@ -182,7 +246,15 @@ export function x3dhSend(
     outputs.push(dhRaw(ekPrivHex, bundle.opkPublic));
   }
 
-  const sk          = kdfX3DH(outputs);
+  let sk: Uint8Array;
+  let pqCtHex = '';
+  if (bundle.pqPublic) {
+    const { ss, ct } = pqEncapsulate(bundle.pqPublic);
+    sk = kdfX3DH(outputs, { ss, pk: fromHex(bundle.pqPublic), ct });
+    pqCtHex = toHex(ct);
+  } else {
+    sk = kdfX3DH(outputs);
+  }
   const aliceState  = ratchetInitAlice(sk, bundle.spkPublic);
 
   const initMsg: InitialMessage = {
@@ -192,6 +264,7 @@ export function x3dhSend(
     opkId:       bundle.opkId,
     headerBytes: '',   // not yet used — caller performs first ratchetEncrypt
     ciphertext:  '',   // filled in by caller after ratchetEncrypt
+    pqCt:        pqCtHex,
   };
 
   return { aliceState, initMsg };
@@ -206,15 +279,29 @@ export function x3dhSend(
  * @param bobSpk      Bob's signed prekey (must match initMsg.spkId)
  * @param bobOpk      Bob's one-time prekey (required iff initMsg.opkId !== null)
  * @param initMsg     Alice's initial message
+ * @param opts        `allowClassical` accepts a message with no PQ ciphertext
  * @returns           Bob's initial RatchetState, ready to call ratchetDecrypt
- * @throws            If SPK ID mismatches or a required OPK is missing
+ * @throws            If SPK ID mismatches, a required OPK is missing, or the PQ
+ *                    component is missing/invalid (an attacker must not be able
+ *                    to strip it)
  */
 export function x3dhReceive(
   bob:      DeviceIdentity,
   bobSpk:   SignedPreKey,
   bobOpk:   OneTimePreKey | null,
   initMsg:  InitialMessage,
+  opts:     X3DHOptions = {},
 ): RatchetState {
+  const hasPq = initMsg.pqCt !== '';
+  if (!hasPq && !opts.allowClassical) {
+    throw new Error('X3DH: classical-only InitialMessage rejected (post-quantum required)');
+  }
+  if (hasPq && !bobSpk.pqPriv) {
+    throw new Error('X3DH: InitialMessage carries a PQ ciphertext but the SPK has no PQ key');
+  }
+  if (hasPq && initMsg.pqCt.length !== PQ_CT_LEN * 2) {
+    throw new Error(`X3DH: pqCt must be ${PQ_CT_LEN} bytes`);
+  }
   if (bobSpk.id !== initMsg.spkId) {
     throw new Error(
       `X3DH: SPK ID mismatch — message uses ${initMsg.spkId}, ` +
@@ -241,7 +328,14 @@ export function x3dhReceive(
     outputs.push(dhRaw(bobOpk.privKey, initMsg.ekPub));
   }
 
-  const sk = kdfX3DH(outputs);
+  let sk: Uint8Array;
+  if (hasPq) {
+    const ct = fromHex(initMsg.pqCt);
+    const ss = pqDecapsulate(bobSpk.pqPriv, ct);
+    sk = kdfX3DH(outputs, { ss, pk: fromHex(bobSpk.pqPub), ct });
+  } else {
+    sk = kdfX3DH(outputs);
+  }
   return ratchetInitBob(sk, bobSpk.privKey, bobSpk.pubKey);
 }
 
@@ -264,5 +358,7 @@ export function buildPreKeyBundle(
     spkSignature:    spk.signature,
     opkId:           opk?.id   ?? null,
     opkPublic:       opk?.pubKey ?? null,
+    pqPublic:        spk.pqPub       || null,
+    pqSignature:     spk.pqSignature || null,
   };
 }

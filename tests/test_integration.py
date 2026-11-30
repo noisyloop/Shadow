@@ -32,6 +32,27 @@ from transport.sealed_sender import (
 
 AD = b"shadow-integration-v0"
 
+# Hybrid sealed sender needs each party's PQ signed prekey. Keep a registry so
+# the existing tests can stay readable: SPKS[ik_dh_pub] -> SignedPreKey.
+SPKS: dict = {}
+
+
+def _register(identity, spk):
+    SPKS[identity.ik_dh_pub] = spk
+
+
+def seal(sender, recipient, state, plaintext):
+    spk = SPKS[recipient.ik_dh_pub]
+    return seal_message(
+        sender, recipient.ik_dh_pub, state, plaintext, AD,
+        recipient_pq_pub=spk.pq_pub, recipient_spk_id=spk.id,
+    )
+
+
+def unseal(recipient, state, env):
+    spk = SPKS[recipient.ik_dh_pub]
+    return unseal_message(recipient, state, env, AD, pq_keys={spk.id: spk.pq_priv})
+
 
 # --------------------------------------------------------------------------- #
 # Helpers
@@ -42,6 +63,8 @@ def establish_session():
     alice = DeviceIdentity.generate()
     bob   = DeviceIdentity.generate()
     spk   = bob.generate_spk(spk_id=1)
+    _register(bob, spk)
+    _register(alice, alice.generate_spk(spk_id=1))   # Bob seals to Alice too
     opks  = bob.generate_opks(2, start_id=10)
     server = PrekeyServer()
     bundle = bob.build_bundle(spk, opks[0])
@@ -66,16 +89,16 @@ def test_full_session_sealed_sender():
     # Alice sends 3 sealed messages to Bob
     for i in range(3):
         plaintext = f"Alice message {i}".encode()
-        env = seal_message(alice, bob.ik_dh_pub, alice_state, plaintext, AD)
-        decrypted, cert = unseal_message(bob, bob_state, env, AD)
+        env = seal(alice, bob, alice_state, plaintext)
+        decrypted, cert = unseal(bob, bob_state, env)
         assert decrypted == plaintext, f"Round {i}: decryption mismatch"
         assert cert.sender_ik_dh_pub == alice.ik_dh_pub, "Sender cert wrong IK"
 
     # Bob replies
     for i in range(3):
         plaintext = f"Bob reply {i}".encode()
-        env = seal_message(bob, alice.ik_dh_pub, bob_state, plaintext, AD)
-        decrypted, cert = unseal_message(alice, alice_state, env, AD)
+        env = seal(bob, alice, bob_state, plaintext)
+        decrypted, cert = unseal(alice, alice_state, env)
         assert decrypted == plaintext
         assert cert.sender_ik_dh_pub == bob.ik_dh_pub
 
@@ -91,7 +114,7 @@ def test_relay_sees_no_sender_identity():
     """
     alice, alice_state, bob, bob_state = establish_session()
 
-    env = seal_message(alice, bob.ik_dh_pub, alice_state, b"secret", AD)
+    env = seal(alice, bob, alice_state, b"secret")
     raw = env.serialize()
 
     # Verify: Alice's IK DH pub bytes do not appear in plaintext in the envelope
@@ -115,7 +138,7 @@ def test_tampered_envelope_rejected():
     """Any modification to the sealed_blob must cause decryption failure."""
     alice, alice_state, bob, bob_state = establish_session()
 
-    env = seal_message(alice, bob.ik_dh_pub, alice_state, b"tamper test", AD)
+    env = seal(alice, bob, alice_state, b"tamper test")
 
     # Flip a byte in the sealed blob (inside the ECIES ciphertext)
     bad_blob = bytearray(env.sealed_blob)
@@ -126,7 +149,7 @@ def test_tampered_envelope_rejected():
     )
 
     try:
-        unseal_message(bob, bob_state, bad_env, AD)
+        unseal(bob, bob_state, bad_env)
         assert False, "Should have raised on tampered envelope"
     except Exception:
         pass  # expected — AESGCM tag verification failure
@@ -152,14 +175,15 @@ def test_expired_sender_certificate():
     # Build the envelope manually with the expired cert
     header, ciphertext = ratchet_encrypt(alice_state, b"expired", AD)
     inner = _pack_inner(expired_cert, header, ciphertext)
-    blob  = _ecies_encrypt(bob.ik_dh_pub, inner)
+    bob_spk = SPKS[bob.ik_dh_pub]
+    blob  = _ecies_encrypt(bob.ik_dh_pub, bob_spk.pq_pub, bob_spk.id, inner)
     env   = SealedEnvelope(
         recipient_key_hint=bob.ik_dh_pub[:8].hex(),
         sealed_blob=blob,
     )
 
     try:
-        unseal_message(bob, bob_state, env, AD)
+        unseal(bob, bob_state, env)
         assert False, "Should have raised on expired cert"
     except ValueError as e:
         assert "expired" in str(e).lower()
@@ -183,7 +207,7 @@ async def _nostr_roundtrip():
         # Bob subscribes for messages addressed to him
         async def on_event(event):
             env = parse_sealed_from_event(event)
-            pt, cert = unseal_message(bob, bob_state, env, AD)
+            pt, cert = unseal(bob, bob_state, env)
             received.append((pt, cert.sender_ik_dh_pub))
 
         await relay.subscribe(
@@ -193,7 +217,7 @@ async def _nostr_roundtrip():
         )
 
         # Alice seals and publishes
-        env = seal_message(alice, bob.ik_dh_pub, alice_state, b"Hello via Nostr!", AD)
+        env = seal(alice, bob, alice_state, b"Hello via Nostr!")
         await publish_sealed(relay, alice_nostr_priv, alice_nostr_pub, bob_nostr_pub, env)
 
     return received
@@ -241,7 +265,7 @@ def test_serialization_roundtrip():
 
     # SealedEnvelope binary round-trip
     _, alice_state2, bob2, bob_state2 = establish_session()
-    env  = seal_message(alice, bob2.ik_dh_pub, alice_state2, b"serial", AD)
+    env  = seal(alice, bob2, alice_state2, b"serial")
     raw2 = env.serialize()
     env2 = SealedEnvelope.deserialize(raw2)
     assert env2.recipient_key_hint == env.recipient_key_hint

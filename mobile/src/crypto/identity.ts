@@ -15,12 +15,66 @@
  *   signData(identity, data)           → Uint8Array  (ed25519 signature)
  *   verifySignature(pubHex, data, sig) → boolean
  *   verifyBundle(identitySignPub, spkPub, spkSig) → boolean
+ *   generatePqKeypair() / pqEncapsulate() / pqDecapsulate()  — ML-KEM-768
+ *   verifyPqKey(identitySignPub, spkPub, pqPub, pqSig)        → boolean
+ *   upgradeSpkPq(identity, spk)  — add a PQ key to a pre-PQ stored SPK
  *   toHex(bytes)   / fromHex(hex)
  */
 
-import { x25519 }     from '@noble/curves/x25519';
-import { ed25519 }    from '@noble/curves/ed25519';
+import { x25519, ed25519 } from '@noble/curves/ed25519';
 import { randomBytes } from '@noble/hashes/utils';
+import { ml_kem768 }   from '@noble/post-quantum/ml-kem.js';
+
+// ─── Post-quantum (ML-KEM-768, FIPS 203) ──────────────────────────────────────
+
+export const PQ_SEED_LEN = 64;     // private key stored as its 64-byte seed (d || z)
+export const PQ_PUB_LEN  = 1184;   // encapsulation key
+export const PQ_CT_LEN   = 1088;   // ciphertext
+
+/** Domain separation for the signature binding a PQ key to one X25519 SPK. */
+const PQ_SPK_SIG_CONTEXT = new TextEncoder().encode('ShadowPQSPKv1');
+
+/** Bytes signed by the identity key: context || spkPub || pqPub. */
+export function pqSpkSignedBody(spkPub: Uint8Array, pqPub: Uint8Array): Uint8Array {
+  const out = new Uint8Array(PQ_SPK_SIG_CONTEXT.length + spkPub.length + pqPub.length);
+  out.set(PQ_SPK_SIG_CONTEXT, 0);
+  out.set(spkPub, PQ_SPK_SIG_CONTEXT.length);
+  out.set(pqPub, PQ_SPK_SIG_CONTEXT.length + spkPub.length);
+  return out;
+}
+
+/** Generate an ML-KEM-768 keypair. Returns the 64-byte seed and 1184-byte public key (hex). */
+export function generatePqKeypair(): { seed: string; pub: string } {
+  const seed = randomBytes(PQ_SEED_LEN);
+  const { publicKey } = ml_kem768.keygen(seed);
+  return { seed: toHex(seed), pub: toHex(publicKey) };
+}
+
+/** Encapsulate to a recipient's ML-KEM-768 public key. */
+export function pqEncapsulate(pqPubHex: string): { ss: Uint8Array; ct: Uint8Array } {
+  const pub = fromHex(pqPubHex);
+  if (pub.length !== PQ_PUB_LEN) {
+    throw new RangeError(`ML-KEM-768 public key must be ${PQ_PUB_LEN} bytes, got ${pub.length}`);
+  }
+  const { cipherText, sharedSecret } = ml_kem768.encapsulate(pub);
+  return { ss: sharedSecret, ct: cipherText };
+}
+
+/**
+ * Decapsulate with the stored seed. ML-KEM uses implicit rejection: a bad
+ * ciphertext yields an unrelated secret (later AEAD verification then fails).
+ */
+export function pqDecapsulate(pqSeedHex: string, ct: Uint8Array): Uint8Array {
+  const seed = fromHex(pqSeedHex);
+  if (seed.length !== PQ_SEED_LEN) {
+    throw new RangeError(`ML-KEM-768 seed must be ${PQ_SEED_LEN} bytes, got ${seed.length}`);
+  }
+  if (ct.length !== PQ_CT_LEN) {
+    throw new RangeError(`ML-KEM-768 ciphertext must be ${PQ_CT_LEN} bytes, got ${ct.length}`);
+  }
+  const { secretKey } = ml_kem768.keygen(seed);
+  return ml_kem768.decapsulate(ct, secretKey);
+}
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -52,6 +106,12 @@ export interface SignedPreKey {
   pubKey:    string;
   /** ed25519 signature of pubKey, produced by ikSignPriv (64 bytes, hex) */
   signature: string;
+  /** ML-KEM-768 seed (64 bytes, hex). Empty/missing on SPKs stored before PQ support. */
+  pqPriv:      string;
+  /** ML-KEM-768 encapsulation key (1184 bytes, hex), published in the bundle */
+  pqPub:       string;
+  /** ed25519 signature over pqSpkSignedBody(pubKey, pqPub) (64 bytes, hex) */
+  pqSignature: string;
 }
 
 /**
@@ -100,13 +160,38 @@ export function generateSignedPreKey(
   const privBytes = randomBytes(32);
   const pubBytes  = x25519.getPublicKey(privBytes);
   const sigBytes  = ed25519.sign(pubBytes, fromHex(identity.ikSignPriv));
+  const pq        = generatePqKeypair();
+  const pqSig     = ed25519.sign(
+    pqSpkSignedBody(pubBytes, fromHex(pq.pub)),
+    fromHex(identity.ikSignPriv),
+  );
 
   return {
     id,
     privKey:   toHex(privBytes),
     pubKey:    toHex(pubBytes),
     signature: toHex(sigBytes),
+    pqPriv:      pq.seed,
+    pqPub:       pq.pub,
+    pqSignature: toHex(pqSig),
   };
+}
+
+/**
+ * Add an ML-KEM key to an SPK stored before post-quantum support, keeping the
+ * X25519 key and id. Returns the upgraded SPK, or null if it already has one.
+ */
+export function upgradeSpkPq(
+  identity: DeviceIdentity,
+  spk:      SignedPreKey,
+): SignedPreKey | null {
+  if (spk.pqPriv && spk.pqPub && spk.pqPub.length === PQ_PUB_LEN * 2) return null;
+  const pq    = generatePqKeypair();
+  const pqSig = ed25519.sign(
+    pqSpkSignedBody(fromHex(spk.pubKey), fromHex(pq.pub)),
+    fromHex(identity.ikSignPriv),
+  );
+  return { ...spk, pqPriv: pq.seed, pqPub: pq.pub, pqSignature: toHex(pqSig) };
 }
 
 /**
@@ -174,6 +259,29 @@ export function verifyBundle(
     return ed25519.verify(
       fromHex(spkSignatureHex),
       fromHex(spkPubHex),
+      fromHex(identitySignPubHex),
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Verify a bundle's PQ key: its signature must cover (SPK pub || PQ pub), which
+ * both authenticates the key and binds it to this exact SPK.
+ */
+export function verifyPqKey(
+  identitySignPubHex: string,
+  spkPubHex:          string,
+  pqPubHex:           string,
+  pqSignatureHex:     string,
+): boolean {
+  try {
+    const pq = fromHex(pqPubHex);
+    if (pq.length !== PQ_PUB_LEN) return false;
+    return ed25519.verify(
+      fromHex(pqSignatureHex),
+      pqSpkSignedBody(fromHex(spkPubHex), pq),
       fromHex(identitySignPubHex),
     );
   } catch {

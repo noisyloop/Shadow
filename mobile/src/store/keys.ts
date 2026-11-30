@@ -16,7 +16,7 @@
  *   opks                — OneTimePreKey[]
  *   initializeIdentity()— generate & persist new identity on first run (no-op if exists)
  *   loadKeys()          — re-hydrate from storage (call on app focus if needed)
- *   rotateSpk()         — generate a new SPK and persist
+ *   rotateSpk()         — generate a new SPK (with a fresh ML-KEM key) and persist
  *   consumeOpk(id)      — remove a used OPK and persist
  *   replenishOpks(n)    — generate n new OPKs and persist
  *   getSession(cId)     — load or return a per-contact ratchet session
@@ -30,6 +30,7 @@ import {
   generateDeviceIdentity,
   generateSignedPreKey,
   generateOneTimePreKey,
+  upgradeSpkPq,
   type DeviceIdentity,
   type SignedPreKey,
   type OneTimePreKey,
@@ -79,6 +80,24 @@ function sessionStorageKey(contactId: string): string {
   return `shadow_session_v1_${contactId.slice(0, 24)}`;
 }
 
+/**
+ * Parse a stored SPK. SPKs saved before post-quantum support have no ML-KEM
+ * key; add one in place (same id and X25519 key) and persist it so hybrid
+ * handshakes work.
+ */
+async function hydrateSpk(
+  identity: DeviceIdentity | null,
+  spkRaw:   string | null,
+): Promise<SignedPreKey | null> {
+  if (!spkRaw) return null;
+  const spk = JSON.parse(spkRaw) as SignedPreKey;
+  if (!identity) return spk;
+  const upgraded = upgradeSpkPq(identity, spk);
+  if (!upgraded) return spk;
+  await SecureStore.setItemAsync(KEY_SPK, JSON.stringify(upgraded));
+  return upgraded;
+}
+
 // ─── Store ────────────────────────────────────────────────────────────────────
 
 export const useKeysStore = create<KeyState>((set, get) => ({
@@ -103,7 +122,7 @@ export const useKeysStore = create<KeyState>((set, get) => ({
       ]);
       set({
         identity,
-        spk:  spkRaw  ? (JSON.parse(spkRaw)  as SignedPreKey)    : null,
+        spk:  await hydrateSpk(identity, spkRaw),
         opks: opksRaw ? (JSON.parse(opksRaw) as OneTimePreKey[]) : [],
       });
       return;
@@ -136,9 +155,10 @@ export const useKeysStore = create<KeyState>((set, get) => ({
       SecureStore.getItemAsync(KEY_SPK),
       SecureStore.getItemAsync(KEY_OPKS),
     ]);
+    const identity = idRaw ? (JSON.parse(idRaw) as DeviceIdentity) : null;
     set({
-      identity: idRaw   ? (JSON.parse(idRaw)   as DeviceIdentity)  : null,
-      spk:      spkRaw  ? (JSON.parse(spkRaw)  as SignedPreKey)     : null,
+      identity,
+      spk:      await hydrateSpk(identity, spkRaw),
       opks:     opksRaw ? (JSON.parse(opksRaw) as OneTimePreKey[])  : [],
     });
   },

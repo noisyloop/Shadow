@@ -1,7 +1,7 @@
 # Shadow Threat Model
 
-**Version:** 0.1 (Research Draft)
-**Date:** 2026-03-14
+**Version:** 0.2 (Research Draft)
+**Date:** 2026-11-30
 **Status:** Pre-audit. Intended for cryptographers and security researchers.
 
 ---
@@ -196,15 +196,23 @@ Shadow's design minimizes what third-party servers hold. No server holds private
 
 ### 3.5 Long-Term Key Compromise (Harvest-Now-Decrypt-Later)
 
-**Capability:** An adversary captures ciphertexts and public key material today and decrypts after cryptanalytic advances (including post-quantum attacks).
+**Capability:** An adversary captures ciphertexts and public key material today and decrypts after cryptanalytic advances (including a cryptographically relevant quantum computer, CRQC).
 
-**Impact against X3DH sessions with OPK:** Requires `EK_A`, `IK_A`, `SPK_B`, and `OPK_B` private keys. `OPK_B.priv` is deleted after X3DH receive. A CRQC (cryptographically relevant quantum computer) could potentially solve X25519 discrete log, making all current long-term keys vulnerable to retroactive decryption.
+**Status: mitigated for sessions established under protocol v0.2.** Initial key agreement and the sealed-sender layer are hybrid: the session key and the sealed-blob key are derived from X25519 **and** ML-KEM-768 (PROTOCOL 4.6, 6.3). A CRQC that solves X25519 discrete log on recorded traffic still lacks the ML-KEM shared secret, so it cannot compute SK, the ratchet root key, or any message key; and an unforeseen break of ML-KEM alone still leaves the X25519 guarantee intact.
 
-**Impact against X3DH sessions without OPK:** Requires `IK_A.priv` and `SPK_B.priv`. Since `SPK_B.priv` is rotated weekly and deleted, historical SPK keys may be irrecoverable.
+**What a CRQC with a recording learns, by layer:**
 
-**Impact against Double Ratchet:** Each DH ratchet step uses an ephemeral keypair deleted immediately after use. A CRQC must break these deleted keys retroactively. This is equivalent to solving discrete log on keys that no longer exist as bitstrings, which is not tractable even for a quantum adversary.
+| Layer | v0.1 (classical) | v0.2 (hybrid) |
+|---|---|---|
+| Message contents | Recoverable (SK from X25519) | Protected (needs ML-KEM break too) |
+| Sender identity / certificate / ratchet header (sealed blob) | Recoverable (static IK DH key) | Protected (needs ML-KEM break too) |
+| Recipient 64-bit key hint, timing, sizes | Visible | Visible (unchanged; metadata is out of scope for the KEM) |
 
-**Planned mitigation:** Phase 6 includes migration to ML-KEM (CRYSTALS-Kyber, FIPS 203) for the X3DH key encapsulation layer.
+**Remaining exposure:**
+- Sessions and sealed blobs created **before** v0.2 stay classical and remain exposed to a future CRQC. Migrate by starting new sessions.
+- Classical mode exists only as an explicit opt-in for legacy peers (`allow_classical`); enabling it re-opens this exposure for those sessions.
+- A single ML-KEM prekey is used per rotation window (no one-time PQ prekeys). Its private key is deleted after the grace period, but a device compromised *within* that window exposes handshakes that used it.
+- The DH ratchet remains X25519-only. This does not weaken confidentiality of recorded traffic (the root key is already hybrid-secret) but means post-compromise recovery assumes a classical adversary (see 8.11).
 
 ### 3.6 Man-in-the-Middle on First Contact
 
@@ -368,7 +376,7 @@ The current implementation does not fully implement this. It is tracked as a req
 | Sealed sender | Yes (ECIES) | Yes | No | Partial (queue routing) |
 | Decentralized relay | Yes (Nostr) | No (Signal servers) | Yes (homeservers) | Yes (SMP relays) |
 | Metadata minimization | Partial (key hint) | Partial (sealed sender) | Limited (homeserver sees metadata) | Strong (no persistent IDs) |
-| Post-quantum roadmap | Planned (Phase 6) | Deployed (PQXDH) | In progress | Not documented |
+| Post-quantum key agreement | Deployed (hybrid X25519 + ML-KEM-768; also sealed sender) | Deployed (PQXDH) | In progress | Not documented |
 | Identity model | Device keypair | Phone number | Homeserver account | Anonymous queue IDs |
 | Key verification | TOFU + OOB (manual) | Safety numbers (UI) | QR code / emoji | Comparison codes |
 | Open specification | Yes | Yes | Yes (MSC) | Partial |
@@ -383,7 +391,7 @@ The current implementation does not fully implement this. It is tracked as a req
 
 - **SimpleX:** Uses a queue-based delivery model that provides strong infrastructure-level sender/recipient unlinkability, stronger than Shadow's current key-hint approach. Contact establishment is more complex but offers better metadata protection. SimpleX does not use long-term identity keys; instead it uses per-contact queue identifiers.
 
-- **Signal PQXDH:** Signal has deployed a post-quantum variant of X3DH using ML-KEM-1024 (formerly Kyber-1024) in addition to X25519. This provides security against harvest-now-decrypt-later attacks even against a future CRQC. Shadow's Phase 6 plans a similar migration.
+- **Signal PQXDH:** Signal has deployed a post-quantum variant of X3DH using ML-KEM-1024 (formerly Kyber-1024) in addition to X25519. Shadow v0.2 takes the same approach with ML-KEM-768 (NIST category 3) and additionally hybridises the sealed-sender layer. Differences from PQXDH: Shadow has a single signed PQ prekey per rotation window (no one-time PQ prekeys), and, like PQXDH, the DH ratchet itself is not yet post-quantum (Signal's SPQR/triple-ratchet work addresses that).
 
 - **Nostr transport:** Shadow's use of Nostr as a transport layer provides censorship resistance and federation that Signal's centralized infrastructure does not. However, Nostr pubkey linkability is a metadata leak that centralized systems (Signal) partially address through their own sealed sender implementation.
 
@@ -463,7 +471,9 @@ The current implementation does not fully implement this. It is tracked as a req
 
 **Impact:** Unknown implementation bugs may exist in the ratchet state machine, wire format parsing, or key derivation. The protocol design follows published specifications (Signal Double Ratchet, Signal X3DH) that have been formally analyzed, but implementation bugs are distinct from design bugs.
 
-**Mitigation:** An independent cryptographic audit is planned as Phase 6 work prior to production deployment. Security researchers are encouraged to review and report findings via the private disclosure process documented in `CONTRIBUTING.md`. The test suite (18 tests across ratchet, X3DH, and integration layers) covers all key protocol properties.
+**Additional note (v0.2):** the ML-KEM implementations are the Python `cryptography` package (OpenSSL), the RustCrypto `ml-kem` crate, and `@noble/post-quantum`. The RustCrypto and noble libraries state they have not been independently audited. Cross-implementation interoperability is checked by a shared test vector (PROTOCOL 4.6.5) but that is not a substitute for review.
+
+**Mitigation:** An independent cryptographic audit is planned as Phase 6 work prior to production deployment. Security researchers are encouraged to review and report findings via the private disclosure process documented in `CONTRIBUTING.md`. The Python, Rust and mobile test suites cover the key protocol properties, including hybrid post-quantum handshakes, downgrade attempts and a cross-implementation interop vector.
 
 ### 8.10 Sender Certificate Not Bound to Message
 
@@ -472,3 +482,15 @@ The current implementation does not fully implement this. It is tracked as a req
 **Impact:** An attacker who obtains a decrypted inner payload (e.g., after compromise of the recipient's device) could re-use the embedded certificate in a different context to attest to the sender's identity falsely. However, re-using the certificate outside the sealed envelope context does not give the attacker access to message content or the ability to forge new messages under the sender's key.
 
 **Mitigation planned:** Bind the sender certificate to the session by including a session nonce or the Double Ratchet header hash in the signed body. This prevents certificate reuse outside of the specific sealed envelope context.
+
+### 8.11 Post-Quantum Limitations (v0.2)
+
+**Current state:** The initial handshake and sealed-sender envelope are hybrid post-quantum. The Double Ratchet's per-message DH steps use X25519 only, and the PQ prekey is a signed (reusable within its window) rather than one-time key.
+
+**Impact:**
+- *Post-compromise security is classical.* If an attacker steals the full ratchet state, recovery on the next DH step holds against a classical adversary; a quantum adversary who recorded the later traffic could compute the new DH secrets and re-derive subsequent chain keys. Confidentiality of traffic recorded *before* the compromise is unaffected.
+- *PQ forward secrecy is per rotation window.* Handshakes that used a PQ prekey are exposed if that prekey's private key is stolen before deletion (default: weekly rotation plus 48 h grace).
+- *Larger messages.* Each bundle grows by about 1.2 KB and each sealed blob by about 1.1 KB, which affects relay size limits and slightly changes the observable size distribution.
+- *No identity-key post-quantum signatures.* Ed25519 signatures (SPK, PQ key, sender certificate) are classical. A quantum adversary could forge them in the future, which affects authentication of *new* sessions after such a break but not the confidentiality of already-recorded hybrid sessions.
+
+**Mitigation planned:** One-time PQ prekeys; a post-quantum ratchet component (periodic KEM re-key); post-quantum signatures (ML-DSA) for identity authentication.
