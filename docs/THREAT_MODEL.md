@@ -417,13 +417,13 @@ The current implementation does not fully implement this. It is tracked as a req
 
 **Mitigation planned:** Configurable TTL for skipped keys (e.g., 7 days). Keys older than the TTL are deleted without being consumed. Late messages arriving after TTL expiry will fail to decrypt. This is a configurable availability-security trade-off.
 
-### 8.4 At-Rest Session State Not Encrypted
+### 8.4 At-Rest Store Encryption (CLI: implemented)
 
-**Current state:** Session state (ratchet state, keys, `MKSKIPPED`) is stored as plaintext JSON on disk in the CLI implementation.
+**Current state (CLI):** All local data (identity keys, ratchet state incl. `MKSKIPPED`, contacts, message history) is encrypted at rest with XChaCha20-Poly1305 under a master key wrapped by Argon2id (m=65536, t=3, p=4) from a user passphrase. See PROTOCOL 9.3. Stores from earlier versions are migrated on first unlock.
 
-**Impact:** Local disk compromise reveals all current ratchet keys and pre-derived skipped keys. Past messages whose keys have been advanced past the current chain key are still protected by forward secrecy.
+**Residual risk:** Security now depends on passphrase strength (minimum 10 characters enforced; Argon2id slows but does not stop offline guessing of weak passphrases). A compromised running process or device still has access to the unlocked master key and plaintext (see 2.1). Plaintext remnants of a pre-encryption store may persist on SSD / copy-on-write filesystems or in earlier backups despite the overwrite-and-delete on migration. The passphrase is unrecoverable if lost.
 
-**Mitigation planned:** Encrypt session store with a 256-bit key derived from a user passphrase via Argon2id (m=65536, t=3, p=4). This provides protection against offline disk attacks without requiring an HSM.
+**Not covered:** The mobile app is unchanged and relies on the OS secure store. Hardware-backed key storage (Secure Enclave / TPM) for the CLI master key remains future work.
 
 ### 8.5 OPK Pool Exhaustion
 

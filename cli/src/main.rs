@@ -6,6 +6,7 @@ mod crypto;
 mod store;
 mod transport;
 mod tui;
+mod vault;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -77,6 +78,8 @@ enum KeyAction {
     Show,
     /// Rotate the signed prekey (recommended weekly)
     Rotate,
+    /// Change the passphrase protecting the local store
+    Passwd,
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -107,6 +110,7 @@ async fn main() -> Result<()> {
         Commands::Key { action } => match action {
             KeyAction::Show   => commands::key::show()?,
             KeyAction::Rotate => commands::key::rotate()?,
+            KeyAction::Passwd => commands::key::passwd()?,
         },
     }
 

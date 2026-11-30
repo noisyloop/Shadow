@@ -19,7 +19,7 @@ pub fn run(name: &str, pubkey: &str, nostr_pub: Option<&str>) -> Result<()> {
     ik_dh_pub.copy_from_slice(&raw);
 
     if store.get_contact(name)?.is_some() {
-        eprintln!("Contact '{}' already exists. Remove ~/.shadow/contacts.json to reset.", name);
+        eprintln!("Contact '{}' already exists. Remove ~/.shadow/contacts.enc to reset.", name);
         return Ok(());
     }
 

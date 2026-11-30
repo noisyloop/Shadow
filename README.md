@@ -152,6 +152,7 @@ shadow send <contact> -m "…" # Send a message (--relay to specify relay)
 shadow recv                  # Poll for messages (--relay, --timeout)
 shadow key show              # Display identity key + QR code
 shadow key rotate            # Rotate signed prekey
+shadow key passwd            # Change the store passphrase
 ```
 
 - [x] Double Ratchet, X3DH, identity ported to Rust (`x25519-dalek`, `ed25519-dalek`, `aes-gcm`)
@@ -185,7 +186,7 @@ shadow key rotate            # Rotate signed prekey
 - [x] `CONTRIBUTING.md` — dev setup, crypto change requirements, responsible disclosure
 - [ ] Independent cryptographic audit
 - [ ] Post-quantum migration path (ML-KEM / CRYSTALS-Kyber for key encapsulation)
-- [ ] Encrypted at-rest session store (Argon2id key derivation)
+- [x] Encrypted at-rest store in the CLI (Argon2id + XChaCha20-Poly1305; `shadow key passwd`)
 - [ ] Header encryption (Signal Double Ratchet §3.8)
 - [ ] Message replay protection
 - [ ] FIPS 140-3 compliance research

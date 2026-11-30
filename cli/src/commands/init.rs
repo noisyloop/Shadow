@@ -5,12 +5,11 @@ use anyhow::Result;
 use crate::store::{IdentityStore, Store};
 
 pub fn run() -> Result<()> {
-    let store = Store::open()?;
-
-    if store.is_initialised() {
+    if Store::exists() {
         eprintln!("Shadow is already initialised. To reset, remove ~/.shadow/");
         return Ok(());
     }
+    let store = Store::open_or_create()?;
 
     let id_store = IdentityStore::new();
     let pub_hex  = id_store.identity_pub_hex();
@@ -24,7 +23,7 @@ pub fn run() -> Result<()> {
     println!("  SPK id:   {}", id_store.spk.id);
     println!("  OPKs:     {} generated", id_store.opks.len());
     println!();
-    println!("  Store:    {}", crate::store::shadow_dir().display());
+    println!("  Store:    {} (encrypted)", crate::store::shadow_dir().display());
 
     Ok(())
 }

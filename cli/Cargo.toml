@@ -32,6 +32,9 @@ hmac          = "0.12"
 sha2          = "0.10"
 rand_core     = { version = "0.6", features = ["getrandom"] }
 zeroize       = { version = "1", features = ["derive"] }
+argon2        = "0.5"            # Argon2id passphrase KDF (at-rest store)
+chacha20poly1305 = "0.10"        # XChaCha20-Poly1305 (at-rest store)
+rpassword     = "7"              # passphrase prompt without echo
 
 # Transport (Nostr WebSocket)
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
@@ -45,3 +48,6 @@ hex           = "0.4"
 # Utilities
 dirs          = "5"
 chrono        = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+tempfile      = "3"

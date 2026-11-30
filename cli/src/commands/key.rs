@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use crate::store::Store;
+use crate::store::{prompt_passphrase, PromptKind, Store};
 
 pub fn show() -> Result<()> {
     let store    = Store::open()?;
@@ -40,6 +40,15 @@ pub fn rotate() -> Result<()> {
     );
     println!("New SPK pub: {}", hex::encode(id_store.spk.pub_key));
 
+    Ok(())
+}
+
+pub fn passwd() -> Result<()> {
+    let store = Store::open()?; // unlocks with the current passphrase
+    eprintln!("Choose a new passphrase (min 10 characters).");
+    let new = prompt_passphrase(PromptKind::New)?;
+    store.change_passphrase(&new)?;
+    println!("Passphrase changed.");
     Ok(())
 }
 
