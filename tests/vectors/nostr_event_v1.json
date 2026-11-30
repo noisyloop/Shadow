@@ -1,0 +1,31 @@
+{
+  "description": "Nostr events signed by the Python implementation",
+  "event": {
+    "id": "93631874501dd6ff05fb19d419f25471128363de73f2408638017e061bdf20ce",
+    "pubkey": "2f79e89a58a9d57fbaa5e4850e9481f13d66970829c22266148e1e68648ee3cc",
+    "created_at": 1796009582,
+    "kind": 14,
+    "tags": [
+      [
+        "p",
+        "104164ae9e0931162f8d316be4e0d8dbec358f484beffca9a7cdf4076e1abab4"
+      ]
+    ],
+    "content": "aGVsbG8gZnJvbSB0aGUgcHl0aG9uIGltcGxlbWVudGF0aW9u",
+    "sig": "9e23828757801339c6b20e3e13303669f85cf5277a00f913a8183f1e7df1c8576eb2edebddb384661d4490ad8b6a2b3fe7f4e0124a73e9345369fd06c068209d"
+  },
+  "replaceable_event": {
+    "id": "aaae3991b21a6456c836b581640d19e670a7da730cc8c45cdf439a07883b31e4",
+    "pubkey": "2f79e89a58a9d57fbaa5e4850e9481f13d66970829c22266148e1e68648ee3cc",
+    "created_at": 1796009582,
+    "kind": 30078,
+    "tags": [
+      [
+        "d",
+        "shadow-prekey-bundle-v1"
+      ]
+    ],
+    "content": "{\"example\": \"bundle\"}",
+    "sig": "efc83d2bb756c08bab7bb7ab513d3db63bcc6f6895b9da74163b3d66c1af002491204efa8a9d032e215e580f46866f08c72555806c6871a881a88d22dc8a01a0"
+  }
+}

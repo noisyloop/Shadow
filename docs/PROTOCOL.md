@@ -13,7 +13,7 @@
 3. [Key Types and Identity Model](#3-key-types-and-identity-model)
 4. [X3DH: Initial Key Agreement](#4-x3dh-initial-key-agreement) (incl. 4.6 hybrid post-quantum)
 5. [Double Ratchet: Session Encryption](#5-double-ratchet-session-encryption)
-6. [Sealed Sender](#6-sealed-sender)
+6. [Sealed Sender](#6-sealed-sender) (incl. 6.7 prekey bundle events, 6.8 message framing)
 7. [Message Wire Formats](#7-message-wire-formats)
 8. [Key Rotation Policies](#8-key-rotation-policies)
 9. [Session Initialization and Teardown](#9-session-initialization-and-teardown)
@@ -710,6 +710,57 @@ Shadow messages are published as Nostr kind-14 events (NIP-17 sealed DMs). The s
 ```
 
 The Nostr keypair is entirely separate from the Shadow identity keypair. It is used only for Nostr relay-level event authentication (preventing event spoofing at the relay). A Nostr relay operator can observe the Nostr pubkeys of sender and recipient, but cannot link them to Shadow cryptographic identity keys.
+
+### 6.7 Prekey Bundle Events (Nostr)
+
+There is no prekey server. A user publishes their bundle as a **replaceable Nostr event** and a contact fetches it by author.
+
+```
+kind:    30078                      (NIP-78 application data; replaceable)
+pubkey:  the publisher's Nostr key
+tags:    [["d", "shadow-prekey-bundle-v1"]]
+content: JSON
+  {
+    "v": 1,
+    "identity_key":      hex(32),    // IK DH public
+    "identity_sign_key": hex(32),    // IK Ed25519 public
+    "spk_id":            uint32,
+    "spk_public":        hex(32),
+    "spk_signature":     hex(64),
+    "pq_public":         hex(1184),  // ML-KEM-768 encapsulation key
+    "pq_signature":      hex(64),    // over "ShadowPQSPKv1" || spk_public || pq_public
+    "opks": [ {"id": uint32, "public": hex(32)}, ... ]   // one-time prekey pool, at most 200
+  }
+```
+
+**Fetching.** The client queries `kinds=[30078]`, `authors=[contact_nostr_pub]`, `#d=[...]`, then *re-checks* every returned event: valid id and BIP340 signature, `pubkey == contact_nostr_pub`, correct kind and `d` tag, newest wins. It never relies on the relay's filtering.
+
+**Authenticating the bundle.**
+* The Nostr signature proves the bundle came from the holder of the contact's Nostr key; a relay can withhold or replay a bundle but cannot forge one.
+* `identity_key` must equal the identity key the contact was added with. Otherwise the bundle is refused (a compromised or substituted Nostr key cannot change who the contact is).
+* `identity_sign_key` is **pinned** the first time it is seen; a later bundle with a different signing key is refused until the user re-verifies the contact out of band.
+* The SPK and PQ signatures are then verified as in Section 4.2.
+
+**One-time prekeys on a serverless network.** Nostr cannot hand out each OPK exactly once. The bundle carries a pool; the sender picks one uniformly at random. The recipient removes an OPK when a handshake uses it, replenishes the pool when it falls below 5, and republishes the bundle. If two senders pick the same OPK the second handshake cannot be completed (the OPK is gone) and that sender must retry; an OPK is never reused, since reuse would only weaken the first-message forward secrecy it exists to provide.
+
+**Staleness.** A relay may serve an *old* bundle. This is detected when the handshake fails: the old SPK private key has been deleted after the grace period (Section 8.1), so the recipient reports "unknown or expired signed prekey" and the sender retries after the recipient republishes.
+
+### 6.8 Message Framing (Nostr kind 14)
+
+The base64 `content` of a kind-14 event is a one-byte type followed by a body:
+
+```
+0x01  INITIAL   InitialMessage (Section 7.3): X3DH handshake + first message
+0x02  MESSAGE   header (40 bytes, Section 7.1) || AEAD ciphertext (Section 7.2)
+```
+
+The event is signed with the sender's Nostr key. In this version **sealed sender is not applied to the CLI transport**: the relay sees the sender and recipient Nostr keys, and the sender's identity key inside an `INITIAL`. Session associated data is `"shadow-session-v1" || min(IK_A, IK_B) || max(IK_A, IK_B)`, identical on both sides.
+
+**Receiving.** Everything from the relay is untrusted. An event is processed only if its id and signature verify and its author is a known contact. `INITIAL` events are handled before `MESSAGE` events, so a message is never examined before the session it depends on. An `INITIAL` must carry the identity key the contact was added with. Ratchet state is saved only after a successful decrypt: decrypting mutates the state even when it fails, so work happens on a copy, and forged or corrupted input cannot damage a session. Processed event ids are remembered (bounded) so re-fetched events are not re-processed; a replayed event is otherwise rejected because its message key is already spent.
+
+**Sending.** The ratchet state is advanced and saved before publishing and rolled back if the relay does not acknowledge the event (`OK` true), so a failed send is simply retried and a message key is never used twice. A handshake whose first message could not be published leaves no session behind.
+
+**Simultaneous initiation.** If both parties start a session before either reads the other's `INITIAL`, they converge deterministically: an `INITIAL` received while holding an established session is ignored; if instead we only initiated (no reply yet), the party with the **smaller identity key keeps its own session** and the other adopts the incoming one. The kept-session party still decrypts and displays the other side's first message, but anything the other party sent on its abandoned session after that first message cannot be decrypted. This is rare and reported to the user.
 
 ---
 

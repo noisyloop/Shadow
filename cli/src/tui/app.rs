@@ -1,8 +1,9 @@
 //! TUI application state and event loop
 
 use std::{
+    future::Future,
     io,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -13,7 +14,17 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 
-use crate::store::{Contact, Message, Store};
+use crate::{
+    messaging::{self, SendKind, DEFAULT_SINCE_SECS},
+    store::{Contact, Message, Store},
+    transport::nostr::{now_unix, RelayClient},
+};
+
+/// Run an async operation from the TUI's synchronous key handler. The UI
+/// pauses while it runs (it is bounded by the relay timeout).
+fn block_on<F: Future>(f: F) -> F::Output {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(f))
+}
 
 // ─────────────────────────────────────────────────────────────
 // Application state
@@ -34,12 +45,13 @@ pub struct App {
     pub scroll_offset: usize,
     pub should_quit:   bool,
     pub status_msg:    String,
+    pub relay_url:     String,
     pub ns:            u32,   // current ratchet step (display only)
     pub spk_id:        u32,   // current SPK id (display only)
 }
 
 impl App {
-    pub fn new(store: Store, contact: Contact) -> Result<Self> {
+    pub fn new(store: Store, contact: Contact, relay_url: String) -> Result<Self> {
         let messages = store.load_messages(&contact)?;
         let id_store = store.load_identity()?;
         let ns = store
@@ -53,7 +65,8 @@ impl App {
             mode: Mode::Insert,
             scroll_offset: 0,
             should_quit: false,
-            status_msg: format!("Chat with {} — i:insert  Esc:normal  q:quit", contact.name),
+            status_msg: format!("Chat with {} — i:insert  Esc:normal  r:refresh  q:quit", contact.name),
+            relay_url,
             ns,
             spk_id: id_store.spk.id,
             store,
@@ -101,6 +114,7 @@ impl App {
             Mode::Normal => match code {
                 KeyCode::Char('i') => self.mode = Mode::Insert,
                 KeyCode::Char('q') => self.should_quit = true,
+                KeyCode::Char('r') => self.refresh(),
                 KeyCode::Up   | KeyCode::Char('k') => self.scroll_up(),
                 KeyCode::Down | KeyCode::Char('j') => self.scroll_down(),
                 _ => {}
@@ -132,61 +146,62 @@ impl App {
         }
     }
 
+    /// Reload messages, session counter and (possibly pinned) contact from disk.
+    fn reload(&mut self) {
+        if let Ok(m) = self.store.load_messages(&self.contact) {
+            self.messages = m;
+        }
+        if let Ok(Some(c)) = self.store.get_contact(&self.contact.name) {
+            self.contact = c;
+        }
+        self.ns = self
+            .store
+            .load_session(&self.contact)
+            .ok()
+            .flatten()
+            .map(|s| s.ns)
+            .unwrap_or(0);
+        self.scroll_offset = self.messages.len().saturating_sub(1);
+    }
+
     fn send_message(&mut self) {
         let text = self.input.trim().to_string();
         if text.is_empty() {
             return;
         }
-        self.input.clear();
-
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-
-        // Encrypt and save (session must exist)
-        let result = self.encrypt_and_save(&text, ts);
+        let relay = RelayClient::new(&self.relay_url);
+        let result = block_on(messaging::send_text(&self.store, &relay, &self.contact, &text));
         match result {
-            Ok(_) => {
-                self.status_msg = format!("Sent at {}", ts);
+            Ok(kind) => {
+                self.input.clear();
+                self.reload();
+                self.status_msg = match kind {
+                    SendKind::Handshake => "Secure session established; message sent".into(),
+                    SendKind::Message   => "Sent".into(),
+                };
             }
-            Err(e) => {
-                self.status_msg = format!("Error: {e}");
-            }
+            // Keep the typed text so the user can retry.
+            Err(e) => self.status_msg = format!("Not sent: {e:#}"),
         }
     }
 
-    fn encrypt_and_save(&mut self, text: &str, ts: i64) -> Result<()> {
-        use crate::commands::send::derive_ad;
-        use crate::crypto::ratchet::ratchet_encrypt;
-
-        let id_store = self.store.load_identity()?;
-
-        let mut state = self
-            .store
-            .load_session(&self.contact)?
-            .ok_or_else(|| anyhow::anyhow!(
-                "No active session. Exchange keys first (X3DH handshake)."
-            ))?;
-
-        let ad = derive_ad(&id_store.identity.ik_dh_pub, &self.contact.ik_dh_pub);
-        let (_header, _ct) = ratchet_encrypt(&mut state, text.as_bytes(), &ad)?;
-        self.ns = state.ns;
-        self.store.save_session(&self.contact, &state)?;
-
-        let msg_id = self.messages.len() as u64;
-        let msg = Message {
-            id: msg_id,
-            from_me: true,
-            text: text.to_string(),
-            timestamp: ts,
-            delivered: false,
-        };
-        self.store.append_message(&self.contact, msg.clone())?;
-        self.messages.push(msg);
-
-        // Scroll to bottom
-        self.scroll_offset = self.messages.len().saturating_sub(1);
-        Ok(())
+    /// Fetch and decrypt new messages from the relay.
+    fn refresh(&mut self) {
+        let relay = RelayClient::new(&self.relay_url);
+        let since = now_unix().saturating_sub(DEFAULT_SINCE_SECS);
+        match block_on(messaging::receive(&self.store, &relay, since)) {
+            Ok(report) => {
+                if report.bundle_dirty {
+                    let _ = block_on(messaging::refresh_bundle(&self.store, &relay));
+                }
+                self.reload();
+                self.status_msg = match (report.messages.len(), report.warnings.first()) {
+                    (0, None)    => "No new messages".into(),
+                    (n, None)    => format!("{n} new message(s)"),
+                    (n, Some(w)) => format!("{n} new message(s); {w}"),
+                };
+            }
+            Err(e) => self.status_msg = format!("Refresh failed: {e:#}"),
+        }
     }
 }
