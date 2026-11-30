@@ -369,9 +369,16 @@ impl Store {
     }
 
     pub fn load_identity(&self) -> Result<IdentityStore> {
-        self.read_enc(&self.base.join("identity.enc"))
+        let mut id: IdentityStore = self
+            .read_enc(&self.base.join("identity.enc"))
             .context("read identity")?
-            .ok_or_else(|| anyhow!("identity not found — run `shadow init` first"))
+            .ok_or_else(|| anyhow!("identity not found — run `shadow init` first"))?;
+        // Stores created before post-quantum support have an SPK with no
+        // ML-KEM key; add one in place so hybrid handshakes work.
+        if id.identity.upgrade_spk_pq(&mut id.spk) {
+            self.save_identity(&id)?;
+        }
+        Ok(id)
     }
 
     // ── Contacts ────────────────────────────────────────────
@@ -570,6 +577,30 @@ mod tests {
         assert!(open(d.path(), false, PASS).is_err());
         let s = open(d.path(), false, "a brand new passphrase").unwrap();
         assert_eq!(s.load_identity().unwrap().identity_pub_hex(), id.identity_pub_hex());
+    }
+
+    #[test]
+    fn pre_pq_identity_is_upgraded_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let s = open(d.path(), true, PASS).unwrap();
+        // Simulate an identity written before PQ support: no pq_* fields at all.
+        let id = IdentityStore::new();
+        let mut v = serde_json::to_value(&id).unwrap();
+        let spk = v["spk"].as_object_mut().unwrap();
+        for k in ["pq_priv", "pq_pub", "pq_signature"] { spk.remove(k); }
+        let old: IdentityStore = serde_json::from_value(v).unwrap();
+        assert!(old.spk.pq_priv.is_empty());
+        s.write_enc(&s.base.join("identity.enc"), &old).unwrap();
+
+        let up = s.load_identity().unwrap();
+        assert_eq!(up.spk.pq_priv.len(), 64);
+        assert_eq!(up.spk.pq_pub.len(), 1184);
+        assert_eq!(up.spk.pub_key, old.spk.pub_key, "X25519 SPK must be unchanged");
+        // persisted, so a second load keeps the same PQ key
+        assert_eq!(s.load_identity().unwrap().spk.pq_pub, up.spk.pq_pub);
+        // and the bundle verifies as hybrid
+        let b = up.identity.build_bundle(&up.spk, None);
+        crate::crypto::identity::verify_bundle(&b, true).unwrap();
     }
 
     #[test]

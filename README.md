@@ -185,7 +185,7 @@ shadow key passwd            # Change the store passphrase
 - [x] `docs/THREAT_MODEL.md` — trust model, 6 threat actors, comparison table
 - [x] `CONTRIBUTING.md` — dev setup, crypto change requirements, responsible disclosure
 - [ ] Independent cryptographic audit
-- [ ] Post-quantum migration path (ML-KEM / CRYSTALS-Kyber for key encapsulation)
+- [x] Hybrid post-quantum key agreement: X25519 + ML-KEM-768 in X3DH (Python, Rust CLI, mobile) and in sealed sender (Python); see `docs/PROTOCOL.md` 4.6
 - [x] Encrypted at-rest store in the CLI (Argon2id + XChaCha20-Poly1305; `shadow key passwd`)
 - [ ] Header encryption (Signal Double Ratchet §3.8)
 - [ ] Message replay protection
@@ -201,7 +201,7 @@ shadow key passwd            # Change the store passphrase
 ```bash
 git clone https://github.com/m0rs3c0d3/Shadow
 cd Shadow
-pip install cryptography pytest websockets
+pip install "cryptography>=48" pytest websockets   # >=48 needed for ML-KEM-768
 python -m pytest tests/ -v
 ```
 

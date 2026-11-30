@@ -94,6 +94,8 @@ class ShadowRelayClient:
         ratchet_state: RatchetState,
         plaintext: bytes,
         AD: bytes,
+        recipient_pq_pub: bytes,
+        recipient_spk_id: int,
     ) -> None:
         """
         Seal *plaintext* with the Double Ratchet + Sealed Sender and publish
@@ -105,6 +107,10 @@ class ShadowRelayClient:
                                (used for ECIES envelope encryption).
         recipient_nostr_pub  : 32-byte secp256k1 x-only public key of the
                                recipient (used as the Nostr 'p' tag).
+        recipient_pq_pub     : Recipient's ML-KEM-768 signed-prekey encapsulation
+                               key (1184 bytes) from a verified PreKeyBundle.
+        recipient_spk_id     : Id of that signed prekey (so the recipient can
+                               select the matching private key).
         ratchet_state        : Mutable Double Ratchet state; advanced in-place.
         plaintext            : Raw message bytes to encrypt.
         AD                   : Associated data bound to the session (e.g.
@@ -122,6 +128,8 @@ class ShadowRelayClient:
             ratchet_state=ratchet_state,
             plaintext=plaintext,
             AD=AD,
+            recipient_pq_pub=recipient_pq_pub,
+            recipient_spk_id=recipient_spk_id,
         )
         await publish_sealed(
             relay=self._relay,

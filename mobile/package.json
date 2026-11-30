@@ -8,7 +8,8 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "lint": "eslint . --ext .ts,.tsx",
-    "type-check": "tsc --noEmit"
+    "type-check": "tsc --noEmit",
+    "test:crypto": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "expo": "~51.0.0",
@@ -24,6 +25,7 @@
     "react-native-svg": "^15.2.0",
     "@noble/curves": "^1.4.0",
     "@noble/hashes": "^1.4.0",
+    "@noble/post-quantum": "^0.7.1",
     "@react-navigation/native": "^6.1.17",
     "@react-navigation/stack": "^6.3.29",
     "zustand": "^4.5.2",
@@ -43,7 +45,9 @@
     "@typescript-eslint/parser": "^7.0.0",
     "eslint": "^8.57.0",
     "eslint-plugin-react": "^7.34.0",
-    "eslint-plugin-react-hooks": "^4.6.0"
+    "eslint-plugin-react-hooks": "^4.6.0",
+    "tsx": "^4.19.0",
+    "@types/node": "^20.14.0"
   },
   "private": true
 }

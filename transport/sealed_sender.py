@@ -19,14 +19,22 @@ Sender certificate:
   Short-lived credential that proves identity to the recipient only.
   The relay never sees it.
 
-ECIES construction for sealed_blob:
+Hybrid post-quantum ECIES construction for sealed_blob (v2):
   1. Generate ephemeral X25519 key (eph_priv, eph_pub)
-  2. shared = DH(eph_priv, recipient_IK_dh_pub)
-  3. enc_key = HKDF(shared, salt=eph_pub, info=b"ShadowSealedSender")
-  4. Encrypt with AES-256-GCM
+  2. ss_dh = DH(eph_priv, recipient_IK_dh_pub)
+  3. (ss_pq, pq_ct) = ML-KEM-768.Encaps(recipient PQ signed prekey)
+  4. enc_key = HKDF(ss_dh || ss_pq, salt=eph_pub || pq_ct,
+                    info=b"ShadowSealedSender-PQ1")
+  5. Encrypt with AES-256-GCM, AAD = header (magic..pq_ct)
+
+Both secrets feed the KDF, so sender identity stays hidden unless BOTH X25519
+and ML-KEM-768 are broken. The PQ key is the recipient's rotating signed
+prekey, so the PQ half also has forward secrecy once that prekey is deleted.
+Only v2 blobs are accepted (no classical fallback, so no downgrade).
 
 Wire format (all big-endian lengths):
-  sealed_blob = eph_pub (32) || nonce (12) || ciphertext+tag
+  sealed_blob = magic "SHSS\x02" (5) || eph_pub (32) || pq_spk_id (4)
+                || pq_ct (1088) || nonce (12) || ciphertext+tag
   inner       = cert_len (4) || cert || hdr_len (4) || hdr || ct_len (4) || ct
 """
 
@@ -35,7 +43,7 @@ import json
 import time
 import struct
 from dataclasses import dataclass
-from typing import Optional
+from typing import Mapping, Optional
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -53,7 +61,7 @@ from core.ratchet import (
     RatchetState, Header,
     ratchet_encrypt, ratchet_decrypt,
 )
-from core.identity import DeviceIdentity
+from core.identity import DeviceIdentity, pq_encapsulate, pq_decapsulate, PQ_CT_LEN
 from transport.nostr import (
     NostrEvent, build_event, decode_payload, LocalRelay,
     schnorr_keygen,
@@ -65,7 +73,9 @@ from transport.nostr import (
 # --------------------------------------------------------------------------- #
 
 CERT_TTL_SECONDS   = 24 * 3600   # sender certificates valid for 24 hours
-SEALED_SENDER_INFO = b"ShadowSealedSender"
+SEALED_SENDER_INFO = b"ShadowSealedSender-PQ1"
+SEALED_MAGIC       = b"SHSS\x02"   # sealed blob format v2 (hybrid X25519 + ML-KEM-768)
+_BLOB_HDR_LEN      = len(SEALED_MAGIC) + 32 + 4 + PQ_CT_LEN
 
 # Allow small clock skew between sender/receiver when validating certificate
 # expiry. Without this, normal NTP drift between devices can cause spurious
@@ -77,52 +87,73 @@ CERT_CLOCK_SKEW_SECONDS = 60
 # ECIES helpers
 # --------------------------------------------------------------------------- #
 
-def _ecies_encrypt(recipient_dh_pub: bytes, plaintext: bytes) -> bytes:
-    """
-    ECIES encrypt plaintext for recipient.
-    Returns: eph_pub (32) || nonce (12) || ciphertext+tag
+def _derive_enc_key(ss_dh: bytes, ss_pq: bytes, eph_pub: bytes, pq_ct: bytes) -> bytes:
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=eph_pub + pq_ct,
+        info=SEALED_SENDER_INFO,
+    ).derive(ss_dh + ss_pq)
 
-    AAD = eph_pub binds the ciphertext to the ephemeral key so that
-    swapping eph_pub in the blob is detected by GCM authentication.
+
+def _ecies_encrypt(
+    recipient_dh_pub: bytes,
+    recipient_pq_pub: bytes,
+    recipient_spk_id: int,
+    plaintext: bytes,
+) -> bytes:
+    """
+    Hybrid ECIES encrypt plaintext for recipient.
+    Returns: magic || eph_pub (32) || pq_spk_id (4) || pq_ct (1088) || nonce (12) || ct+tag
+
+    AAD is the whole header (magic..pq_ct), so swapping the ephemeral key, the
+    KEM ciphertext or the prekey id is detected by GCM authentication.
     """
     eph_priv_obj = X25519PrivateKey.generate()
-    eph_priv     = eph_priv_obj.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
     eph_pub      = eph_priv_obj.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
-    shared  = eph_priv_obj.exchange(X25519PublicKey.from_public_bytes(recipient_dh_pub))
-    enc_key = HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=eph_pub,
-        info=SEALED_SENDER_INFO,
-    ).derive(shared)
+    ss_dh = eph_priv_obj.exchange(X25519PublicKey.from_public_bytes(recipient_dh_pub))
+    ss_pq, pq_ct = pq_encapsulate(recipient_pq_pub)
+    enc_key = _derive_enc_key(ss_dh, ss_pq, eph_pub, pq_ct)
 
-    nonce = os.urandom(12)
-    ct    = AESGCM(enc_key).encrypt(nonce, plaintext, eph_pub)
-    return eph_pub + nonce + ct
+    header = SEALED_MAGIC + eph_pub + struct.pack(">I", recipient_spk_id) + pq_ct
+    nonce  = os.urandom(12)
+    ct     = AESGCM(enc_key).encrypt(nonce, plaintext, header)
+    return header + nonce + ct
 
 
-def _ecies_decrypt(recipient_dh_priv: bytes, blob: bytes) -> bytes:
+def _ecies_decrypt(
+    recipient_dh_priv: bytes,
+    pq_keys: Mapping[int, bytes],
+    blob: bytes,
+) -> bytes:
     """
-    ECIES decrypt. blob = eph_pub (32) || nonce (12) || ciphertext+tag
+    Hybrid ECIES decrypt. ``pq_keys`` maps PQ signed-prekey id -> ML-KEM seed,
+    so a blob addressed to a recently rotated (still retained) prekey decrypts.
     """
-    if len(blob) < 44 + 16:   # 32 eph_pub + 12 nonce + 16 GCM tag minimum
-        raise ValueError("Sealed blob too short to be a valid ECIES envelope")
+    if len(blob) < _BLOB_HDR_LEN + 12 + 16:   # header + nonce + GCM tag minimum
+        raise ValueError("Sealed blob too short to be a valid hybrid ECIES envelope")
+    if blob[:len(SEALED_MAGIC)] != SEALED_MAGIC:
+        raise ValueError("Unsupported sealed blob version (hybrid v2 required)")
 
-    eph_pub  = blob[:32]
-    nonce    = blob[32:44]
-    ct       = blob[44:]
+    o       = len(SEALED_MAGIC)
+    eph_pub = blob[o:o+32];                         o += 32
+    spk_id  = struct.unpack(">I", blob[o:o+4])[0];  o += 4
+    pq_ct   = blob[o:o+PQ_CT_LEN];                  o += PQ_CT_LEN
+    header  = blob[:o]
+    nonce   = blob[o:o+12];                         o += 12
+    ct      = blob[o:]
+
+    pq_seed = pq_keys.get(spk_id)
+    if pq_seed is None:
+        raise ValueError(f"No post-quantum prekey with id {spk_id} (expired or unknown)")
 
     priv_obj = X25519PrivateKey.from_private_bytes(recipient_dh_priv)
-    shared   = priv_obj.exchange(X25519PublicKey.from_public_bytes(eph_pub))
-    enc_key  = HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=eph_pub,
-        info=SEALED_SENDER_INFO,
-    ).derive(shared)
+    ss_dh    = priv_obj.exchange(X25519PublicKey.from_public_bytes(eph_pub))
+    ss_pq    = pq_decapsulate(pq_seed, pq_ct)
+    enc_key  = _derive_enc_key(ss_dh, ss_pq, eph_pub, pq_ct)
 
-    return AESGCM(enc_key).decrypt(nonce, ct, eph_pub)
+    return AESGCM(enc_key).decrypt(nonce, ct, header)
 
 
 # --------------------------------------------------------------------------- #
@@ -312,17 +343,23 @@ def seal_message(
     ratchet_state:   RatchetState,
     plaintext:       bytes,
     AD:              bytes,
+    *,
+    recipient_pq_pub: bytes,
+    recipient_spk_id: int,
 ) -> SealedEnvelope:
     """
     Encrypt a message using the Double Ratchet, then wrap it in a sealed sender
     envelope so the transport layer (relay) cannot determine the sender.
+
+    ``recipient_pq_pub`` / ``recipient_spk_id`` are the recipient's ML-KEM-768
+    signed-prekey encapsulation key and its id (from a verified PreKeyBundle).
 
     Returns a SealedEnvelope ready to be published over Nostr (or any transport).
     """
     cert   = issue_certificate(sender)
     header, ciphertext = ratchet_encrypt(ratchet_state, plaintext, AD)
     inner  = _pack_inner(cert, header, ciphertext)
-    blob   = _ecies_encrypt(recipient_ik_pub, inner)
+    blob   = _ecies_encrypt(recipient_ik_pub, recipient_pq_pub, recipient_spk_id, inner)
     hint   = recipient_ik_pub[:8].hex()
     return SealedEnvelope(recipient_key_hint=hint, sealed_blob=blob)
 
@@ -332,18 +369,23 @@ def unseal_message(
     ratchet_state:   RatchetState,
     envelope:        SealedEnvelope,
     AD:              bytes,
+    *,
+    pq_keys:         Mapping[int, bytes],
 ) -> tuple[bytes, SenderCertificate]:
     """
     Decrypt a sealed sender envelope.
 
-    1. ECIES-decrypt the sealed_blob with the recipient's IK DH private key.
+    ``pq_keys`` maps each retained PQ signed-prekey id to its ML-KEM seed.
+
+    1. Hybrid-ECIES-decrypt the sealed_blob with the recipient's IK DH private
+       key and the matching ML-KEM prekey.
     2. Extract and verify the sender certificate.
     3. Double Ratchet decrypt the message body.
 
     Returns (plaintext, sender_certificate).
     Raises on any authentication failure.
     """
-    inner  = _ecies_decrypt(recipient.ik_dh_priv, envelope.sealed_blob)
+    inner  = _ecies_decrypt(recipient.ik_dh_priv, pq_keys, envelope.sealed_blob)
     cert, header, ciphertext = _unpack_inner(inner)
     cert.verify()    # raises if expired or signature invalid
     plaintext = ratchet_decrypt(ratchet_state, header, ciphertext, AD)
