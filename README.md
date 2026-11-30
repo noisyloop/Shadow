@@ -2,9 +2,10 @@
 
 > End-to-end encrypted communications. No phone number. No central identity authority.
 
-Shadow is an open-source, research-grade encrypted messaging protocol and application. It implements the Signal Double Ratchet and X3DH handshake from scratch, with a focus on auditability, minimal dependencies, and a privacy model that does not require a phone number or any KYC-linked identifier to participate.
+Shadow is an open-source, research-grade encrypted messaging protocol with reference implementations in Python, Rust and TypeScript. It implements the Signal Double Ratchet and an X3DH handshake from scratch, hardened with a hybrid post-quantum key agreement (X25519 + ML-KEM-768), with a focus on auditability, minimal dependencies, and a privacy model that does not require a phone number or any KYC-linked identifier.
 
-This is both a research project and a real application. The protocol is designed to be readable — someone with a cryptography background should be able to audit the full implementation in an afternoon.
+> **⚠️ Status: research prototype. It is not yet a working messenger.**
+> The cryptographic core is implemented and tested, but the pieces that connect two real people (prekey distribution, session setup, signed relay publishing, receive-and-decrypt) are not finished. See [What works today](#what-works-today) and [What is not built yet](#what-is-not-built-yet). Do not use Shadow to protect real secrets. It has had no independent audit.
 
 ---
 
@@ -12,31 +13,60 @@ This is both a research project and a real application. The protocol is designed
 
 Phone numbers are a legal handle, not a technical requirement. Every major encrypted messenger ties identity to a phone number, which is a government-accessible identifier by design. Shadow uses a device-generated keypair as the sole identity primitive. No registration. No account. No number.
 
-This is also a response to ongoing 0-day vulnerabilities affecting encryption implementations, and to platforms removing end-to-end encryption from features that previously had it. Shadow is open source, auditable, and the encryption is the product — not a checkbox.
+This is also a response to ongoing 0-day vulnerabilities affecting encryption implementations, and to platforms removing end-to-end encryption from features that previously had it. Shadow is open source and auditable, and the encryption is the product, not a checkbox.
+
+---
+
+## What works today
+
+| Component | Works | Does not work yet |
+|---|---|---|
+| **Python reference** (`core/`, `transport/`) | Full protocol as a library: hybrid X3DH, Double Ratchet, sealed sender, Nostr events. **44 tests pass**, including full two-party conversations over an in-process relay. | No command-line app or UI. Only exercised against the in-process `LocalRelay`, never against a live relay. |
+| **Rust CLI** (`cli/`) | `init`, `add`, `key show/rotate/passwd`. Identity generation, contacts, and a **passphrase-encrypted local store** (Argon2id + XChaCha20-Poly1305). Crypto library (ratchet, hybrid X3DH) with 23 passing tests. | **Cannot exchange messages.** No command establishes a session, so `send` and the chat TUI refuse to run. `send` publishes *unsigned* Nostr events (public relays reject these). `recv` does not decrypt; it stores `<encrypted — N bytes>` placeholders. |
+| **Mobile** (`mobile/`) | Identity and prekey generation, secure key storage, QR display/scan of identity keys, contact list, verification screen. Crypto layer (hybrid X3DH, ratchet) with 9 passing tests. | **Not connected to the network**: the Nostr client exists but nothing uses it. Chat without a session just stores plaintext locally. No handshake is ever started. UI has no automated tests. |
+| **Cross-implementation** | A shared test vector proves Python, Rust and TypeScript derive the same session key and decrypt the same hybrid handshake message. | Rust and mobile have no sealed-sender code; wire formats outside X3DH are not cross-tested. |
+
+In short: **the cryptography is real and verified; the application around it is a scaffold.**
+
+## What is not built yet
+
+These are the gaps between "tested crypto library" and "two people can talk":
+
+1. **Prekey distribution.** Alice needs Bob's prekey bundle to start a session. There is no server or Nostr convention for publishing and fetching bundles (`PrekeyServer` is an in-memory stub), and `shadow add` takes only an identity key, not a bundle.
+2. **Session establishment in the CLI and mobile app.** `x3dh_send` / `x3dh_receive` are not called from any command or screen.
+3. **Signed Nostr events in Rust.** BIP340 Schnorr signing exists only in Python. The Rust `recv` checks the event id but not the signature.
+4. **Receive-and-decrypt.** The Rust `recv` does not decrypt, and the mobile app never receives.
+5. **Sealed sender outside Python.** Rust and mobile send raw ratchet ciphertext, not sealed envelopes.
+6. **Mobile networking.** Wire `transport/nostr.ts` into the chat flow.
 
 ---
 
 ## Protocol overview
 
-Shadow implements two interlocking cryptographic systems:
+Shadow combines these systems (full specification in [`docs/PROTOCOL.md`](docs/PROTOCOL.md)):
 
-**X3DH (Extended Triple Diffie-Hellman)** — the initial handshake. Establishes a shared secret between two parties asynchronously. Bob does not need to be online when Alice initiates. Uses identity keys, signed prekeys, and one-time prekeys.
+**Hybrid X3DH** — the initial handshake. Establishes a shared secret asynchronously (Bob need not be online) from identity keys, signed prekeys and one-time prekeys. Alice also encapsulates to Bob's **ML-KEM-768** prekey and mixes the KEM secret into the same key derivation, so the session key is safe unless *both* X25519 and ML-KEM-768 are broken. This protects recorded traffic against "harvest now, decrypt later" by a future quantum computer. Hybrid is mandatory by default: a bundle or message without the PQ component is rejected, so a malicious prekey server cannot downgrade the handshake.
 
-**Double Ratchet** — the ongoing session encryption. Every message is encrypted with a unique key derived from two ratchets running in parallel: a Diffie-Hellman ratchet that rotates the root key on each reply, and a symmetric ratchet that derives per-message keys from chain keys.
+**Double Ratchet** — the ongoing session encryption. Every message uses a unique key derived from two ratchets: a Diffie-Hellman ratchet that rotates the root key on each reply, and a symmetric ratchet that derives per-message keys.
 
-**Sealed Sender** — hides the sender's identity from the relay. The relay sees only an opaque blob addressed to a key hint. The sender certificate is encrypted inside the ECIES envelope and visible only to the recipient.
+**Sealed Sender** — hides the sender's identity from the relay. The relay sees only an opaque blob addressed to an 8-byte key hint. The sender certificate and ratchet header are inside a hybrid (X25519 + ML-KEM-768) ECIES envelope visible only to the recipient.
 
-**Nostr transport** — messages are published as kind-14 encrypted events to public Nostr relays. No server to run, no registration, no cost.
+**Nostr transport** — messages are published as kind-14 events to Nostr relays: no server to run, no registration.
 
 Properties:
 - Forward secrecy — past messages are safe even if current keys are compromised
 - Break-in recovery — future messages are re-secured after the next DH ratchet step
+- Post-quantum confidentiality of recorded sessions (hybrid handshake)
 - Message key independence — each message uses a unique key
 - Out-of-order delivery — skipped message keys are stored and used when late messages arrive
-- Sealed sender — relay cannot determine who is messaging whom
-- OPK replenishment — one-time prekey pool auto-refills when it falls below threshold
+- Sender anonymity toward the relay (sealed sender)
+- At-rest encryption of the Rust CLI's local store
 
-Primitives: X25519 (DH), HKDF-SHA256 (key derivation), AES-256-GCM (AEAD), HMAC-SHA256 (chain ratchet), Ed25519 (identity signing).
+**What the post-quantum upgrade does not cover:** the DH ratchet itself and the Ed25519 signatures are still classical, so post-compromise recovery assumes a classical attacker ([`THREAT_MODEL.md` 8.11](docs/THREAT_MODEL.md)).
+
+Primitives: X25519 (DH), ML-KEM-768 (PQ KEM), HKDF-SHA256 (key derivation), AES-256-GCM (message AEAD), HMAC-SHA256 (chain ratchet), Ed25519 (identity signing), BIP340 Schnorr (Nostr events), Argon2id + XChaCha20-Poly1305 (CLI at-rest store).
+
+> **Breaking change in protocol v0.2:** the hybrid upgrade changed the `InitialMessage` and sealed-blob wire formats. Older v0.1 messages are not accepted. Existing ratchet sessions are unaffected.
 
 ---
 
@@ -44,151 +74,70 @@ Primitives: X25519 (DH), HKDF-SHA256 (key derivation), AES-256-GCM (AEAD), HMAC-
 
 ```
 Shadow/
-├── core/                        # Python reference implementation (Phases 0–1)
+├── core/                        # Python reference implementation
 │   ├── ratchet.py               # Double Ratchet — KDF_RK, KDF_CK, encrypt, decrypt
-│   ├── x3dh.py                  # X3DH send/receive, InitialMessage wire format
-│   └── identity.py              # DeviceIdentity, SPK, OPK, PrekeyServer
-├── transport/                   # Network / relay layer (Phases 2–3)
+│   ├── x3dh.py                  # Hybrid X3DH send/receive, InitialMessage wire format
+│   └── identity.py              # DeviceIdentity, SPK (+ML-KEM key), OPK, PrekeyServer stub
+├── transport/                   # Network / relay layer
 │   ├── nostr.py                 # BIP340 Schnorr, NostrEvent, NostrRelay, LocalRelay
-│   ├── sealed_sender.py         # ECIES envelope, SenderCertificate, seal/unseal
-│   └── relay_client.py          # ShadowRelayClient — high-level send/receive over Nostr
+│   ├── sealed_sender.py         # Hybrid ECIES envelope, SenderCertificate, seal/unseal
+│   └── relay_client.py          # ShadowRelayClient — send/receive over Nostr
 ├── tests/
-│   ├── test_ratchet.py          # 8 tests — all Double Ratchet properties
+│   ├── test_ratchet.py          # 8 tests — Double Ratchet properties
 │   ├── test_x3dh.py             # 5 tests — X3DH handshake + OPK replenishment
-│   └── test_integration.py      # 8 tests — sealed sender + Nostr + wire-format hardening
-├── cli/                         # Rust CLI/TUI (Phase 4)
+│   ├── test_integration.py      # 8 tests — sealed sender + Nostr + wire-format hardening
+│   ├── test_pq.py               # 23 tests — hybrid PQ, downgrade attacks, interop vector
+│   └── vectors/                 # Cross-implementation test vector (Python → Rust/TS)
+├── cli/                         # Rust CLI/TUI
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs              # clap CLI: init, add, send, recv, key
-│       ├── commands/            # init, add, key, send (Nostr-wired), recv (Nostr-wired)
-│       ├── crypto/              # ratchet.rs, identity.rs, x3dh.rs
+│       ├── commands/            # init, add, key, send, recv
+│       ├── crypto/              # ratchet.rs, identity.rs, x3dh.rs, pq.rs (ML-KEM-768)
 │       ├── transport/           # nostr.rs (tokio-tungstenite WebSocket)
 │       ├── tui/                 # app.rs, ui.rs (ratatui TUI)
-│       └── store.rs             # ~/.shadow/ JSON persistence
-├── mobile/                      # React Native / Expo app (Phase 5)
+│       ├── store.rs             # ~/.shadow/ encrypted persistence
+│       └── vault.rs             # Argon2id key wrapping + XChaCha20-Poly1305
+├── mobile/                      # React Native / Expo app
 │   ├── App.tsx
 │   ├── package.json
+│   ├── tests/pq.test.ts         # Hybrid X3DH tests + Python interop vector
 │   └── src/
 │       ├── crypto/              # identity.ts, ratchet.ts, x3dh.ts (@noble)
 │       ├── store/               # keys.ts, messages.ts, contacts.ts (zustand)
-│       ├── transport/           # nostr.ts (WebSocket Nostr client, auto-reconnect)
+│       ├── transport/           # nostr.ts (not yet wired into the UI)
 │       ├── screens/             # Home, Chat, AddContact, Key, Verify
 │       ├── components/          # MessageBubble, QRDisplay
 │       └── navigation/          # index.tsx
 └── docs/
-    ├── PROTOCOL.md              # Full cryptographic protocol specification
+    ├── PROTOCOL.md              # Cryptographic protocol specification (v0.2)
     └── THREAT_MODEL.md          # Trust model, threat actors, known weaknesses
 ```
 
 ---
 
-## Status
+## Status by phase
 
-### Phase 0 — Double Ratchet ✅
-**Complete. 8/8 tests passing.**
+| Phase | Area | State |
+|---|---|---|
+| 0 | Double Ratchet (Python) | ✅ Done, 8 tests |
+| 1 | X3DH handshake (Python) | ✅ Done, 5 tests |
+| 2 | Nostr transport | 🟡 Python client + in-process relay tested; Rust publishes unsigned events; mobile client not wired in |
+| 3 | Sealed sender | 🟡 Done and tested in Python only |
+| 4 | Rust CLI/TUI | 🟡 Crypto, identity, contacts and encrypted store work; **no session setup, send/recv not functional** |
+| 5 | Mobile app | 🟡 UI scaffold and key management; **not networked, no handshake** |
+| 6 | Hardening | 🟡 In progress (below) |
 
-- [x] X25519 DH key exchange
-- [x] HKDF-SHA256 root and chain key derivation
-- [x] AES-256-GCM AEAD with random 12-byte nonce
-- [x] HMAC-SHA256 symmetric chain ratchet (`0x01` / `0x02` constants, Signal spec)
-- [x] DH ratchet step on new sender key
-- [x] Skipped message key store (up to 1000 keys)
-- [x] Forward secrecy, break-in recovery, out-of-order delivery, AD binding, header integrity
+### Phase 6 — Hardening
 
----
-
-### Phase 1 — X3DH Handshake ✅
-**Complete. 5/5 tests passing.**
-
-- [x] DeviceIdentity — X25519 DH keypair + Ed25519 signing keypair
-- [x] SignedPreKey — medium-term X25519, signed by IK, rotatable
-- [x] OneTimePrekeys — ephemeral X25519, consumed once per session
-- [x] X3DH sender (Alice): verify SPK sig, EK generation, DH1–DH4, SK derivation
-- [x] X3DH receiver (Bob): mirror DH ops, init ratchet, decrypt initial message
-- [x] Graceful degradation when no OPK available (3-DH fallback)
-- [x] OPK consumed and never reused
-- [x] OPK replenishment — pool auto-refills below low-water mark (5 keys)
-- [x] PreKeyBundle serialization (binary + JSON)
-- [x] PrekeyServer stub with `needs_replenishment` signal
-
----
-
-### Phase 2 — Nostr Transport ✅
-**Complete. Wired to `wss://relay.damus.io` by default.**
-
-- [x] BIP340 Schnorr signatures on secp256k1 (pure Python)
-- [x] NostrEvent canonical serialization and signing
-- [x] NostrRelay async WebSocket client — publish and subscribe
-- [x] LocalRelay in-process stub for testing
-- [x] `subscribe_kind14()` — kind-14 sealed DM subscription
-- [x] `ShadowRelayClient` — high-level send/receive combining Nostr + SealedSender
-- [x] CLI `send --relay <url>` publishes to Nostr relay
-- [x] CLI `recv --relay <url> --timeout <s>` polls for new messages
-- [x] Mobile `transport/nostr.ts` — React Native WebSocket client with auto-reconnect
-
----
-
-### Phase 3 — Sealed Sender ✅
-**Complete. 8/8 integration tests passing.**
-
-- [x] ECIES envelope — ephemeral X25519 + HKDF-SHA256 + AES-256-GCM
-- [x] `eph_pub` bound as AEAD associated data (tampering detected)
-- [x] SenderCertificate — short-lived Ed25519-signed credential (24h TTL)
-- [x] `recipient_key_hint` — first 8 bytes of recipient IK pub (routing only)
-- [x] `seal_message` / `unseal_message` public API
-- [x] Nostr event integration — envelope published as kind-14 event
-- [x] Relay sees no sender identity in plaintext
-- [x] Tampered envelope rejected, expired certificate rejected
-
----
-
-### Phase 4 — Rust CLI/TUI ✅
-**Complete. Builds clean (ratatui 0.30, crossterm 0.29, tokio-tungstenite 0.24).**
-
-```
-shadow init                  # Generate device identity keypair
-shadow add <name> <pubkey>   # Add a contact by public key
-shadow send <contact> -m "…" # Send a message (--relay to specify relay)
-shadow recv                  # Poll for messages (--relay, --timeout)
-shadow key show              # Display identity key + QR code
-shadow key rotate            # Rotate signed prekey
-shadow key passwd            # Change the store passphrase
-```
-
-- [x] Double Ratchet, X3DH, identity ported to Rust (`x25519-dalek`, `ed25519-dalek`, `aes-gcm`)
-- [x] `~/.shadow/` JSON store — identity, contacts, sessions, messages
-- [x] ratatui TUI for interactive messaging sessions
-- [x] Nostr WebSocket transport (`tokio-tungstenite`)
-- [x] `send` publishes sealed messages to Nostr relay
-- [x] `recv` subscribes to kind-14 events, decrypts, stores
-
----
-
-### Phase 5 — Mobile App ✅
-**Complete. React Native / Expo scaffold.**
-
-- [x] Crypto layer: `@noble/curves` (X25519, Ed25519), `@noble/hashes` (HKDF, HMAC), SubtleCrypto (AES-256-GCM)
-- [x] Zustand stores with `expo-secure-store` persistence
-- [x] HomeScreen — contact list with verified ✓ badges
-- [x] ChatScreen — E2E encrypted thread, shield icon header button for key verification
-- [x] AddContactScreen — QR scanner (`shadow://key/<hex>`) + manual hex paste
-- [x] KeyScreen — QR display of own identity key, SPK metadata, copy/share
-- [x] **VerifyScreen** — side-by-side QR display of both keys, "Mark as Verified" / "Remove Verification", orange out-of-band verification warning
-- [x] OPK auto-replenishment — `consumeOpk()` triggers `replenishOpks(10)` when pool < 5
-- [x] `transport/nostr.ts` — WebSocket Nostr client, pub/sub, EOSE handling, exponential backoff reconnect
-
----
-
-### Phase 6 — Hardening + Publication 🔲
-
-- [x] `docs/PROTOCOL.md` — full cryptographic protocol specification
-- [x] `docs/THREAT_MODEL.md` — trust model, 6 threat actors, comparison table
-- [x] `CONTRIBUTING.md` — dev setup, crypto change requirements, responsible disclosure
-- [ ] Independent cryptographic audit
-- [x] Hybrid post-quantum key agreement: X25519 + ML-KEM-768 in X3DH (Python, Rust CLI, mobile) and in sealed sender (Python); see `docs/PROTOCOL.md` 4.6
-- [x] Encrypted at-rest store in the CLI (Argon2id + XChaCha20-Poly1305; `shadow key passwd`)
+- [x] `docs/PROTOCOL.md`, `docs/THREAT_MODEL.md`, `CONTRIBUTING.md`
+- [x] Hybrid post-quantum key agreement: X25519 + ML-KEM-768 in X3DH (Python, Rust, mobile) and sealed sender (Python)
+- [x] Encrypted at-rest store in the CLI (Argon2id + XChaCha20-Poly1305, `shadow key passwd`)
+- [x] Cross-implementation interop test vector
+- [ ] Independent cryptographic audit (including the RustCrypto and noble ML-KEM libraries, which are themselves unaudited)
 - [ ] Header encryption (Signal Double Ratchet §3.8)
 - [ ] Message replay protection
+- [ ] Post-quantum ratchet and post-quantum signatures
 - [ ] FIPS 140-3 compliance research
 - [ ] Conference submission (DEF CON / BSides)
 
@@ -199,30 +148,40 @@ shadow key passwd            # Change the store passphrase
 ### Python (reference implementation + tests)
 
 ```bash
-git clone https://github.com/m0rs3c0d3/Shadow
+git clone https://github.com/noisyloop/Shadow
 cd Shadow
 pip install "cryptography>=48" pytest websockets   # >=48 needed for ML-KEM-768
 python -m pytest tests/ -v
 ```
 
-Expected: `21 passed`
+Expected: `44 passed`
 
 ### Rust CLI
 
 ```bash
 cd cli
+cargo test                    # 23 tests
 cargo build --release
-./target/release/shadow init
-./target/release/shadow key show
+./target/release/shadow init          # asks you to choose a passphrase (min 10 chars)
+./target/release/shadow key show      # prompts for it, prints your identity key
+./target/release/shadow add alice <64-hex-identity-key>
+./target/release/shadow key passwd    # change the passphrase
 ```
+
+Your keys, contacts and message history are encrypted under that passphrase. **It cannot be recovered if lost.** For scripts you may set `SHADOW_PASSPHRASE`, but that is visible to other processes of the same user. A store created by an older version (plaintext) is encrypted automatically the first time you unlock it.
+
+`shadow send` and `shadow recv` currently cannot exchange messages; see [What is not built yet](#what-is-not-built-yet).
 
 ### Mobile (React Native / Expo)
 
 ```bash
 cd mobile
 npm install
+npm run test:crypto           # hybrid X3DH tests (runs under Node)
 npx expo start
 ```
+
+The app builds a key identity and UI but does not send messages over the network yet.
 
 ---
 
@@ -232,18 +191,20 @@ Shadow has been reviewed for the following issues (fixed):
 
 | Issue | Severity | Fixed |
 |-------|----------|-------|
-| ECIES AES-GCM called with `AAD=None` | Critical | ✓ `eph_pub` bound as AAD |
+| ECIES AES-GCM called with `AAD=None` | Critical | ✓ Whole envelope header bound as AAD |
 | `_unpack_inner` no bounds checks on length fields | High | ✓ Explicit checks added |
-| `InitialMessage.deserialize` no bounds checks | High | ✓ Explicit checks added |
+| `InitialMessage.deserialize` no bounds checks | High | ✓ Explicit checks added (incl. PQ ciphertext length) |
 | `schnorr_sign` used `assert` (disabled by `-O`) | High | ✓ Replaced with `ValueError` |
-| `_ecies_decrypt` no minimum-length check | High | ✓ Rejects blobs < 60 bytes |
+| `_ecies_decrypt` no minimum-length check | High | ✓ Rejects blobs shorter than header + nonce + tag |
 | `SealedEnvelope.deserialize` no bounds checks | High | ✓ Explicit checks added |
 | `SenderCertificate.deserialize` no bounds checks | Medium | ✓ Explicit checks added |
 | `Header.deserialize` no length check | Medium | ✓ Rejects < 40-byte input |
 | `NostrEvent.from_dict` no schema validation | Medium | ✓ Type and presence checks |
 | Sender cert verification too strict on clock skew | Low | ✓ 60s tolerance window |
+| CLI keys, sessions and message history stored as plaintext JSON | High | ✓ Encrypted at rest (Argon2id + XChaCha20-Poly1305) |
+| Initial key agreement vulnerable to harvest-now-decrypt-later | High | ✓ Hybrid X25519 + ML-KEM-768 with downgrade protection |
 
-Known weaknesses in the current phase are documented in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md). To report a vulnerability privately, see [`CONTRIBUTING.md`](CONTRIBUTING.md#9-security-vulnerability-disclosure).
+Known weaknesses are documented in [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md). They include: no header encryption, no replay protection, unbounded lifetime of skipped keys, classical (non-PQ) DH ratchet and signatures, and no independent audit. To report a vulnerability privately, see [`CONTRIBUTING.md`](CONTRIBUTING.md#9-security-vulnerability-disclosure).
 
 ---
 
@@ -251,6 +212,8 @@ Known weaknesses in the current phase are documented in [`docs/THREAT_MODEL.md`]
 
 - [Signal Double Ratchet specification](https://signal.org/docs/specifications/doubleratchet/)
 - [Signal X3DH specification](https://signal.org/docs/specifications/x3dh/)
+- [Signal PQXDH specification](https://signal.org/docs/specifications/pqxdh/)
+- [NIST FIPS 203 (ML-KEM)](https://csrc.nist.gov/pubs/fips/203/final)
 - [BIP340 Schnorr signatures](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki)
 - [Nostr Protocol](https://github.com/nostr-protocol/nostr)
 - [Noise Protocol Framework](https://noiseprotocol.org/)
